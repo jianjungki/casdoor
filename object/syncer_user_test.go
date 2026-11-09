@@ -18,7 +18,37 @@ package object
 import (
 	"fmt"
 	"testing"
+
+	"github.com/casdoor/casdoor/util"
 )
+
+func TestCalculateHashIncludesSyncedGroups(t *testing.T) {
+	syncer := &Syncer{
+		Type:         "DingTalk",
+		Organization: "vzoom",
+		TableColumns: []*TableColumn{
+			{Name: "userid", CasdoorName: "Name", IsHashed: true},
+		},
+	}
+	base := &OriginalUser{Name: "u1", Groups: []string{util.GetId("vzoom", "100")}}
+	h1 := syncer.calculateHash(base)
+	base.Groups = []string{util.GetId("vzoom", "200")}
+	h2 := syncer.calculateHash(base)
+	if h1 == h2 {
+		t.Fatalf("hash should change when synced groups change")
+	}
+}
+
+func TestNormalizeSyncedUserGroups(t *testing.T) {
+	syncer := &Syncer{Type: "DingTalk", Organization: "vzoom"}
+	got := syncer.normalizeSyncedUserGroups([]string{"1052452706", util.GetId("vzoom", "99")})
+	if len(got) != 2 {
+		t.Fatalf("expected 2 groups, got %v", got)
+	}
+	if got[0] != util.GetId("vzoom", "1052452706") || got[1] != util.GetId("vzoom", "99") {
+		t.Fatalf("bare dept id should become owner/name, got %v", got)
+	}
+}
 
 func TestGetUsers(t *testing.T) {
 	InitConfig()

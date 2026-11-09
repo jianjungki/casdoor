@@ -16,11 +16,56 @@ package object
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/casdoor/casdoor/conf"
 	"github.com/casdoor/casdoor/util"
 )
+
+// syncerPopulatesGroupsFromUpstream is true for API syncers that set User.Groups from
+// the provider (dept membership) rather than via TableColumns. Those groups must be
+// included in the sync hash and in SQL update columns, otherwise department moves in
+// DingTalk/WeCom never reach Casdoor after the user is first created.
+func syncerPopulatesGroupsFromUpstream(syncerType string) bool {
+	switch syncerType {
+	case "DingTalk", "WeCom", "Lark", "Google Workspace":
+		return true
+	default:
+		return false
+	}
+}
+
+func groupsHashValue(groups []string) string {
+	if len(groups) == 0 {
+		return ""
+	}
+	cp := append([]string(nil), groups...)
+	sort.Strings(cp)
+	return strings.Join(cp, ",")
+}
+
+// normalizeSyncedUserGroups ensures group IDs use the Casdoor "owner/name" form.
+// Legacy DingTalk syncs sometimes stored bare department IDs, which break the
+// user edit UI (tags show numbers instead of department names).
+func (syncer *Syncer) normalizeSyncedUserGroups(groups []string) []string {
+	if len(groups) == 0 {
+		return groups
+	}
+	out := make([]string, 0, len(groups))
+	for _, g := range groups {
+		g = strings.TrimSpace(g)
+		if g == "" {
+			continue
+		}
+		if !strings.Contains(g, "/") {
+			g = util.GetId(syncer.Organization, g)
+		}
+		out = append(out, g)
+	}
+	sort.Strings(out)
+	return out
+}
 
 type OriginalUser = User
 
@@ -96,6 +141,10 @@ func (syncer *Syncer) updateUserForOriginalFields(user *User, key string) (bool,
 		columns = append(columns, "lark")
 	}
 
+	if syncerPopulatesGroupsFromUpstream(syncer.Type) {
+		columns = append(columns, "groups")
+	}
+
 	affected, err := ormer.Engine.Where(key+" = ? and owner = ?", syncer.getUserValue(&oldUser, key), oldUser.Owner).Cols(columns...).Update(user)
 	if err != nil {
 		return false, err
@@ -111,6 +160,10 @@ func (syncer *Syncer) calculateHash(user *OriginalUser) string {
 		if tableColumn.IsHashed {
 			values = append(values, m[tableColumn.Name])
 		}
+	}
+
+	if syncerPopulatesGroupsFromUpstream(syncer.Type) {
+		values = append(values, groupsHashValue(user.Groups))
 	}
 
 	s := strings.Join(values, "|")

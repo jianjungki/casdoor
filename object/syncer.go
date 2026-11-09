@@ -357,6 +357,10 @@ func RunSyncerAsync(syncer *Syncer) {
 		if err := syncer.initAdapter(); err != nil {
 			return err
 		}
+		// Match RunSyncer: refresh groups before users so memberships reference existing rows.
+		if err := syncer.syncGroups(); err != nil {
+			fmt.Printf("Warning: syncGroups() error: %s\n", err.Error())
+		}
 		return syncer.syncUsers()
 	})
 }

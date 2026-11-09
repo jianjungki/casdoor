@@ -117,6 +117,10 @@ func (syncer *Syncer) createUserFromOriginalUser(originalUser *OriginalUser, aff
 		}
 	}
 
+	if syncerPopulatesGroupsFromUpstream(syncer.Type) {
+		user.Groups = syncer.normalizeSyncedUserGroups(user.Groups)
+	}
+
 	if user.Properties == nil {
 		user.Properties = map[string]string{}
 	}
