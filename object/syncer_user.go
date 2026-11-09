@@ -16,7 +16,7 @@ package object
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/casdoor/casdoor/conf"
@@ -29,20 +29,15 @@ import (
 // DingTalk/WeCom never reach Casdoor after the user is first created.
 func syncerPopulatesGroupsFromUpstream(syncerType string) bool {
 	switch syncerType {
-	case "DingTalk", "WeCom", "Lark", "Google Workspace":
+	case "DingTalk", "WeCom", "Google Workspace":
 		return true
 	default:
 		return false
 	}
 }
 
-func groupsHashValue(groups []string) string {
-	if len(groups) == 0 {
-		return ""
-	}
-	cp := append([]string(nil), groups...)
-	sort.Strings(cp)
-	return strings.Join(cp, ",")
+func (syncer *Syncer) groupsHashValue(groups []string) string {
+	return strings.Join(syncer.normalizeSyncedUserGroups(groups), ",")
 }
 
 // normalizeSyncedUserGroups ensures group IDs use the Casdoor "owner/name" form.
@@ -63,8 +58,8 @@ func (syncer *Syncer) normalizeSyncedUserGroups(groups []string) []string {
 		}
 		out = append(out, g)
 	}
-	sort.Strings(out)
-	return out
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 type OriginalUser = User
@@ -144,6 +139,8 @@ func (syncer *Syncer) updateUserForOriginalFields(user *User, key string) (bool,
 	if syncerPopulatesGroupsFromUpstream(syncer.Type) {
 		columns = append(columns, "groups")
 	}
+	slices.Sort(columns)
+	columns = slices.Compact(columns)
 
 	affected, err := ormer.Engine.Where(key+" = ? and owner = ?", syncer.getUserValue(&oldUser, key), oldUser.Owner).Cols(columns...).Update(user)
 	if err != nil {
@@ -156,14 +153,19 @@ func (syncer *Syncer) updateUserForOriginalFields(user *User, key string) (bool,
 func (syncer *Syncer) calculateHash(user *OriginalUser) string {
 	values := []string{}
 	m := syncer.getMapFromOriginalUser(user)
+	groupsFromUpstream := syncerPopulatesGroupsFromUpstream(syncer.Type)
 	for _, tableColumn := range syncer.TableColumns {
 		if tableColumn.IsHashed {
+			// API memberships are hashed once below, independently of column mappings.
+			if groupsFromUpstream && strings.EqualFold(tableColumn.CasdoorName, "Groups") {
+				continue
+			}
 			values = append(values, m[tableColumn.Name])
 		}
 	}
 
-	if syncerPopulatesGroupsFromUpstream(syncer.Type) {
-		values = append(values, groupsHashValue(user.Groups))
+	if groupsFromUpstream {
+		values = append(values, syncer.groupsHashValue(user.Groups))
 	}
 
 	s := strings.Join(values, "|")
