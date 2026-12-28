@@ -204,7 +204,7 @@ func (syncer *Syncer) syncUsers() (err error) {
 			}
 		}
 	} else if len(oUsers) != 0 {
-		policy := strings.ToLower(strings.TrimSpace(syncer.OrphanUserPolicy))
+		policy := syncer.getOrphanUserPolicy()
 		switch policy {
 		case "delete":
 			err = syncer.deleteRemovedUsers(users, myOUsers, key)
@@ -219,6 +219,17 @@ func (syncer *Syncer) syncUsers() (err error) {
 	}
 
 	return nil
+}
+
+func (syncer *Syncer) getOrphanUserPolicy() string {
+	policy := strings.ToLower(strings.TrimSpace(syncer.OrphanUserPolicy))
+	if policy == "" && syncer.Type == "DingTalk" {
+		// DingTalk syncers existed before RegisterType/RegisterSource were
+		// recorded, so the built-in "created by this syncer" check misses old
+		// leavers. A non-write-back DingTalk directory is the source of truth.
+		return "disable"
+	}
+	return policy
 }
 
 // forbidRemovedUsers forbids the users created by this syncer that no longer exist upstream
@@ -263,6 +274,9 @@ func (syncer *Syncer) forbidRemovedUsersWithFilter(users []*User, myOUsers map[s
 func (syncer *Syncer) deleteRemovedUsers(users []*User, myOUsers map[string]*User, key string) error {
 	deleted := 0
 	for _, user := range users {
+		if user.IsAdmin {
+			continue
+		}
 		if _, ok := myOUsers[syncer.getUserValue(user, key)]; ok {
 			continue
 		}

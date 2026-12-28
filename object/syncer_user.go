@@ -215,7 +215,7 @@ func (syncer *Syncer) calculateHash(user *OriginalUser) string {
 		}
 	}
 	if syncer.managesForbidden() {
-		values = append(values, m["IsForbidden"])
+		values = append(values, util.BoolToString(user.IsForbidden))
 	}
 
 	if groupsFromUpstream {

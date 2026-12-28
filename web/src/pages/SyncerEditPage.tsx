@@ -391,6 +391,18 @@ export default function SyncerEditPage() {
       labelKey: "syncer:Is read-only",
       when: (ctx) => hasDatabaseSchema(ctx.record.type),
     },
+    {
+      type: "select",
+      name: "orphanUserPolicy",
+      labelKey: "syncer:Orphan user policy",
+      when: (ctx) => !hasDatabaseSchema(ctx.record.type) || ctx.record.isReadOnly,
+      options: () => [
+        {value: "", label: i18next.t("general:Default")},
+        {value: "off", label: i18next.t("syncer:Off")},
+        {value: "disable", label: i18next.t("syncer:Disable")},
+        {value: "delete", label: i18next.t("syncer:Delete")},
+      ],
+    },
     {type: "switch", name: "isEnabled", labelKey: "general:Is enabled"},
     {
       // the antd page gives the test its own labelled row rather than a header button

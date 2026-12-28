@@ -95,8 +95,8 @@ func TestCalculateHashSyncedGroupNormalization(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			user := &OriginalUser{Name: "u1", Groups: tt.groups}
-			// managesForbidden() contributes the (unmapped) IsForbidden slot for DingTalk.
-			want := util.GetMd5Hash("u1||" + tt.value)
+			// managesForbidden() hashes the original IsForbidden value for DingTalk.
+			want := util.GetMd5Hash("u1|0|" + tt.value)
 			if got := syncer.calculateHash(user); got != want {
 				t.Fatalf("expected canonical hash %s, got %s", want, got)
 			}
@@ -128,7 +128,7 @@ func TestCalculateHashMappedGroupsOnce(t *testing.T) {
 				TableColumns: append([]*TableColumn{{Name: "userid", CasdoorName: "Name", IsHashed: true}}, tt.columns...),
 			}
 			user := &OriginalUser{Name: "u1", Groups: []string{"test-org/100"}}
-			want := util.GetMd5Hash("u1||test-org/100")
+			want := util.GetMd5Hash("u1|0|test-org/100")
 			if got := syncer.calculateHash(user); got != want {
 				t.Fatalf("groups must be hashed exactly once: expected %s, got %s", want, got)
 			}
@@ -144,7 +144,7 @@ func TestCalculateHashLarkPreservesLegacyHash(t *testing.T) {
 	}
 	provider := &LarkSyncerProvider{Syncer: syncer}
 	user := provider.larkUserToOriginalUser(&LarkUser{UserId: "u1"})
-	want := util.GetMd5Hash("u1|")
+	want := util.GetMd5Hash("u1|0")
 	if got := syncer.calculateHash(user); got != want {
 		t.Fatalf("Lark must retain its pre-migration hash: expected %s, got %s", want, got)
 	}
