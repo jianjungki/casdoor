@@ -288,7 +288,8 @@ const authInfo = {
   },
   PayPal: {
     scope: "openid%20profile%20email",
-    endpoint: "https://www.sandbox.paypal.com/connect",
+    endpoint: "https://www.paypal.com/connect",
+    endpoint2: "https://www.sandbox.paypal.com/connect",
   },
   SalesForce: {
     scope: "openid%20profile%20email",
@@ -370,19 +371,12 @@ const authInfo = {
     scope: "user:read",
     endpoint: "https://zoom.us/oauth/authorize",
   },
-  MetaMask: {
-    scope: "",
-    endpoint: "",
-  },
-  Web3Onboard: {
-    scope: "",
-    endpoint: "",
-  },
 };
 
 export function getProviderUrl(provider) {
   if (provider.category === "OAuth") {
-    const type = Setting.isCustomOAuthType(provider.type) ? "Custom" : provider.type;
+    // a Plugin provider builds its authorization URL from the template like Custom does
+    const type = Setting.isCustomOAuthType(provider.type) || provider.type === "Plugin" ? "Custom" : provider.type;
     const endpoint = authInfo[type].endpoint;
     const urlObj = new URL(endpoint);
 
@@ -395,7 +389,7 @@ export function getProviderUrl(provider) {
 
     return `${urlObj.protocol}//${host}`;
   } else {
-    const info = Setting.OtherProviderInfo[provider.category][provider.type];
+    const info = Setting.OtherProviderInfo[provider.category]?.[provider.type];
     // avoid crash when provider is not found
     if (info) {
       return info.url;
@@ -404,13 +398,127 @@ export function getProviderUrl(provider) {
   }
 }
 
+// WeChat's QR page takes a stylesheet (href) when it is framed: the code is centered and the open
+// platform app's name is left out, as it is not the name of the site the visitor is on. The title
+// goes too where the sign-in page shows its own, see getWechatQrConnectUrl
+function getWechatQrCssHref(withTitle: boolean) {
+  const css = "html,body{height:100%;margin:0;background:#fff}" +
+    ".impowerBox{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;width:auto;padding:0;margin:0}" +
+    (withTitle ? ".impowerBox .title{font-size:22px;font-weight:600;color:#171717;margin:0 0 20px}" : ".impowerBox .title{display:none}") +
+    ".impowerBox .qrcode{width:220px;height:220px;margin:0;border:1px solid #ecebe6;border-radius:16px;padding:12px}" +
+    ".impowerBox .info{width:auto}.impowerBox .status{padding:0;text-align:center}" +
+    ".impowerBox .status_browser p:nth-child(2){display:none}.impowerBox .status p{font-size:14px;color:#666}";
+  return `data:text/css;base64,${btoa(css)}`;
+}
+
+// the frame's name attribute tells /callback it is that frame, see AuthCallback and AuthCallbackHandler.js
+export const WECHAT_QR_FRAME_NAME = "casdoor-wechat-qr";
+
+/**
+ * The WeChat QR code (open platform website app) for a frame on the sign-in page. self_redirect keeps
+ * the scan's redirect in that frame, where AuthCallback hands it to the page around it.
+ */
+export function getWechatQrConnectUrl(application: any, provider: any) {
+  const url = new URL(getAuthUrl(application, provider, "signin"));
+  url.searchParams.set("self_redirect", "true");
+  url.searchParams.set("href", getWechatQrCssHref(false));
+  return url.toString();
+}
+
+/** the providers whose authorize endpoint takes an OIDC login_hint, GitHub calls it "login" */
+const LOGIN_HINT_PARAMS: Record<string, string> = {
+  "Google": "login_hint",
+  "AzureAD": "login_hint",
+  "AzureADB2C": "login_hint",
+  "MicrosoftOnline": "login_hint",
+  "Okta": "login_hint",
+  "Auth0": "login_hint",
+  "ADFS": "login_hint",
+  "Casdoor": "login_hint",
+  "Custom": "login_hint",
+  "GitHub": "login",
+};
+
+/**
+ * The login_hint that the application sent to Casdoor's own authorize page, so that the upstream
+ * identity provider can pick or prefill the same account
+ */
+export function getLoginHint(): string {
+  return new URLSearchParams(window.location.search).get("login_hint") ?? "";
+}
+
+// the OIDC prompt values each identity provider accepts; Google rejects prompt=login, so only these are passed on
+const PROMPT_VALUES: Record<string, string[]> = {
+  "Google": ["consent", "select_account"],
+  "AzureAD": ["login", "consent", "select_account"],
+  "MicrosoftOnline": ["login", "consent", "select_account"],
+  "Okta": ["login", "consent"],
+  "Auth0": ["login", "consent"],
+  "ADFS": ["login"],
+  "Casdoor": ["login"],
+  "Custom": ["login", "consent", "select_account"],
+  "GitHub": ["select_account"],
+};
+
+/**
+ * The prompt that the application sent to Casdoor's own authorize page, limited to the values the
+ * upstream identity provider supports, so that the user can e.g. pick another Google account
+ */
+export function getUpstreamPrompt(providerType: string): string {
+  const allowed = PROMPT_VALUES[providerType];
+  if (!allowed) {
+    return "";
+  }
+  const prompt = new URLSearchParams(window.location.search).get("prompt") ?? "";
+  return prompt.split(" ").filter(value => allowed.includes(value)).join(" ");
+}
+
+// the identity providers whose authorize endpoint takes the OIDC max_age
+const MAX_AGE_PROVIDERS = ["Google", "AzureAD", "MicrosoftOnline", "Okta", "Auth0", "Casdoor", "Custom"];
+
+/**
+ * The max_age that the application sent to Casdoor's own authorize page, so that the upstream
+ * identity provider asks for credentials again instead of reusing an older session of its own
+ */
+export function getUpstreamMaxAge(providerType: string): string {
+  if (!MAX_AGE_PROVIDERS.includes(providerType)) {
+    return "";
+  }
+  const maxAge = new URLSearchParams(window.location.search).get("max_age") ?? "";
+  return /^\d+$/.test(maxAge) ? maxAge : "";
+}
+
+function appendParam(url: string, param: string, value: string) {
+  if (!value || url.includes(`${param}=`)) {
+    return url;
+  }
+  const hashIndex = url.indexOf("#");
+  const base = hashIndex === -1 ? url : url.slice(0, hashIndex);
+  const hash = hashIndex === -1 ? "" : url.slice(hashIndex);
+  return `${base}${base.includes("?") ? "&" : "?"}${param}=${encodeURIComponent(value)}${hash}`;
+}
+
 export function getAuthUrl(application: any, provider: any, method: string, code?: string) {
+  const url = buildAuthUrl(application, provider, method, code);
+  if (!url || method === "link" || !/^https?:/.test(url)) {
+    return url;
+  }
+
+  const type = Setting.isCustomOAuthType(provider?.type) ? "Custom" : provider?.type;
+  const loginHintParam = LOGIN_HINT_PARAMS[type];
+  const withHint = loginHintParam ? appendParam(url, loginHintParam, getLoginHint()) : url;
+  const withPrompt = appendParam(withHint, "prompt", getUpstreamPrompt(type));
+  return appendParam(withPrompt, "max_age", getUpstreamMaxAge(type));
+}
+
+function buildAuthUrl(application: any, provider: any, method: string, code?: string) {
   if (application === null || provider === null) {
     return "";
   }
-  const type = Setting.isCustomOAuthType(provider.type) ? "Custom" : provider.type;
+  // a Plugin provider builds its authorization URL from the template like Custom does
+  const type = Setting.isCustomOAuthType(provider.type) || provider.type === "Plugin" ? "Custom" : provider.type;
   let endpoint = authInfo[type].endpoint;
-  const redirectOrigin = application.forcedRedirectOrigin ? application.forcedRedirectOrigin : window.location.origin;
+  const redirectOrigin = application.forcedRedirectOrigin ? application.forcedRedirectOrigin : Setting.getOriginUrl();
   let redirectUri = `${redirectOrigin}/callback`;
   let scope = authInfo[type].scope;
   // Allow provider.scopes to override default scope if specified
@@ -429,6 +537,7 @@ export function getAuthUrl(application: any, provider: any, method: string, code
   const codeVerifier = generateCodeVerifier();
   const codeChallenge = generateCodeChallenge(codeVerifier);
   storeCodeVerifier(state, codeVerifier);
+  const pkceQuery = provider.enablePkce ? `&code_challenge=${codeChallenge}&code_challenge_method=S256` : "";
 
   if (provider.type === "AzureAD") {
     if (provider.domain !== "") {
@@ -444,6 +553,8 @@ export function getAuthUrl(application: any, provider: any, method: string, code
     }
   } else if (provider.type === "Lark" && provider.disableSsl) {
     endpoint = authInfo[provider.type].endpoint2;
+  } else if (provider.type === "PayPal" && provider.subType === "Sandbox") {
+    endpoint = authInfo[provider.type].endpoint2;
   }
 
   if (provider.type === "Google" || provider.type === "GitHub" || provider.type === "Facebook"
@@ -452,9 +563,9 @@ export function getAuthUrl(application: any, provider: any, method: string, code
     || provider.type === "Bitbucket" || provider.type === "Box" || provider.type === "CloudFoundry" || provider.type === "Dailymotion"
     || provider.type === "DigitalOcean" || provider.type === "Discord" || provider.type === "Dropbox" || provider.type === "EveOnline" || provider.type === "Gitea"
     || provider.type === "Heroku" || provider.type === "InfluxCloud" || provider.type === "Instagram" || provider.type === "Intercom" || provider.type === "Kakao"
-    || provider.type === "MailRu" || provider.type === "Meetup" || provider.type === "MicrosoftOnline" || provider.type === "Naver" || provider.type === "Nextcloud"
+    || provider.type === "Mailru" || provider.type === "Meetup" || provider.type === "MicrosoftOnline" || provider.type === "Naver" || provider.type === "Nextcloud"
     || provider.type === "OneDrive" || provider.type === "Oura" || provider.type === "Patreon" || provider.type === "PayPal" || provider.type === "SalesForce"
-    || provider.type === "SoundCloud" || provider.type === "Spotify" || provider.type === "Strava" || provider.type === "Stripe" || provider.type === "Tumblr"
+    || provider.type === "Soundcloud" || provider.type === "Spotify" || provider.type === "Strava" || provider.type === "Stripe" || provider.type === "Tumblr"
     || provider.type === "Twitch" || provider.type === "Typetalk" || provider.type === "Uber" || provider.type === "VK" || provider.type === "Wepay"
     || provider.type === "Xero" || provider.type === "Yahoo" || provider.type === "Yammer" || provider.type === "Yandex" || provider.type === "Zoom") {
     return `${endpoint}?client_id=${provider.clientId}&redirect_uri=${redirectUri}&scope=${scope}&response_type=code&state=${state}`;
@@ -479,7 +590,9 @@ export function getAuthUrl(application: any, provider: any, method: string, code
       if (provider.clientId2 && provider?.disableSsl && provider?.signName === "media") {
         return `${redirectOrigin}/callback?state=${state}&code=${"wechat_oa:" + code}`;
       }
-      return `${endpoint}?appid=${provider.clientId}&redirect_uri=${redirectUri}&scope=${scope}&response_type=code&state=${state}#wechat_redirect`;
+      // framed in another site, the scan comes back in the frame: a cross-origin frame may not move the page around it
+      const framed = Setting.inIframe() ? `&self_redirect=true&href=${encodeURIComponent(getWechatQrCssHref(true))}` : "";
+      return `${endpoint}?appid=${provider.clientId}&redirect_uri=${redirectUri}&scope=${scope}&response_type=code&state=${state}${framed}#wechat_redirect`;
     }
   } else if (provider.type === "WeCom") {
     if (provider.subType === "Internal") {
@@ -517,7 +630,7 @@ export function getAuthUrl(application: any, provider: any, method: string, code
   } else if (provider.type === "Alipay") {
     return `${endpoint}?app_id=${provider.clientId}&scope=auth_user&redirect_uri=${redirectUri}&state=${state}&response_type=code&scope=${scope}&display=popup`;
   } else if (provider.type === "Casdoor") {
-    return `${provider.domain}/login/oauth/authorize?client_id=${provider.clientId}&redirect_uri=${redirectUri}&state=${state}&response_type=code&scope=${scope}`;
+    return `${provider.domain}/login/oauth/authorize?client_id=${provider.clientId}&redirect_uri=${redirectUri}&state=${state}&response_type=code&scope=${scope}${pkceQuery}`;
   } else if (provider.type === "Infoflow") {
     return `${endpoint}?appid=${provider.clientId}&redirect_uri=${redirectUri}?state=${state}`;
   } else if (provider.type === "Apple") {
@@ -525,12 +638,19 @@ export function getAuthUrl(application: any, provider: any, method: string, code
   } else if (provider.type === "Steam") {
     return `${endpoint}?openid.claimed_id=http://specs.openid.net/auth/2.0/identifier_select&openid.identity=http://specs.openid.net/auth/2.0/identifier_select&openid.mode=checkid_setup&openid.ns=http://specs.openid.net/auth/2.0&openid.realm=${redirectOrigin}&openid.return_to=${redirectUri}?state=${state}`;
   } else if (provider.type === "Okta") {
-    return `${provider.domain}/v1/authorize?client_id=${provider.clientId}&redirect_uri=${redirectUri}&state=${state}&response_type=code&scope=${scope}`;
+    return `${provider.domain}/v1/authorize?client_id=${provider.clientId}&redirect_uri=${redirectUri}&state=${state}&response_type=code&scope=${scope}${pkceQuery}`;
   } else if (provider.type === "Douyin" || provider.type === "TikTok") {
     return `${endpoint}?client_key=${provider.clientId}&redirect_uri=${redirectUri}&state=${state}&response_type=code&scope=${scope}`;
   } else if (provider.type === "Kwai") {
     return `${endpoint}?app_id=${provider.clientId}&redirect_uri=${redirectUri}&state=${state}&response_type=code&scope=${scope}`;
+  } else if (provider.type === "Plugin" && !provider.customAuthUrl) {
+    // the plugin signs in on the page with its own script and comes back with the code, see web/src/ee/lib/plugin-signin.ts
+    return `${redirectUri}?state=${encodeURIComponent(state)}`;
   } else if (type === "Custom") {
+    if (/\{[a-zA-Z_][a-zA-Z0-9_]*\}/.test(provider.customAuthUrl ?? "")) {
+      const values: Record<string, string> = {clientId: provider.clientId, redirectUri, scope: provider.scopes ?? "", state, codeChallenge};
+      return provider.customAuthUrl.replace(/\{([a-zA-Z_][a-zA-Z0-9_]*)\}/g, (_: string, name: string) => encodeURIComponent(values[name] ?? ""));
+    }
     let authUrl = `${provider.customAuthUrl}?client_id=${provider.clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&scope=${encodeURIComponent(provider.scopes)}&response_type=code&state=${encodeURIComponent(state)}`;
     if (provider.enablePkce) {
       authUrl += `&code_challenge=${codeChallenge}&code_challenge_method=S256`;
@@ -550,10 +670,6 @@ export function getAuthUrl(application: any, provider: any, method: string, code
     // Telegram uses widget-based authentication
     // Redirect to a page that displays the Telegram login widget
     return `${redirectOrigin}/telegram-login?state=${state}`;
-  } else if (provider.type === "MetaMask") {
-    return `${redirectUri}?state=${state}`;
-  } else if (provider.type === "Web3Onboard") {
-    return `${redirectUri}?state=${state}`;
   }
 }
 

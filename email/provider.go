@@ -18,16 +18,22 @@ type EmailProvider interface {
 	Send(fromAddress string, fromName string, toAddress []string, subject string, content string) error
 }
 
-func GetEmailProvider(typ string, clientId string, clientSecret string, host string, port int, sslMode string, endpoint string, method string, httpHeaders map[string]string, bodyMapping map[string]string, contentType string, enableProxy bool) EmailProvider {
+func GetEmailProvider(typ string, clientId string, clientSecret string, host string, port int, sslMode string, endpoint string, method string, httpHeaders map[string]string, bodyMapping map[string]string, contentType string, enableProxy bool, tokenUrl string, scopes string) EmailProvider {
 	switch typ {
 	case "Azure ACS":
 		return NewAzureACSEmailProvider(clientSecret, host)
 	case "Custom HTTP Email":
-		return NewHttpEmailProvider(endpoint, method, httpHeaders, bodyMapping, contentType)
+		return NewHttpEmailProvider(endpoint, method, httpHeaders, bodyMapping, contentType, enableProxy)
 	case "SendGrid":
 		return NewSendgridEmailProvider(clientSecret, host, endpoint)
 	case "Resend":
 		return NewResendEmailProvider(clientSecret)
+	case "Microsoft 365":
+		return NewMicrosoft365EmailProvider(clientId, clientSecret, host, port, sslMode, enableProxy, tokenUrl, scopes)
+	case "Microsoft Graph":
+		return NewMicrosoftGraphEmailProvider(clientId, clientSecret, tokenUrl, scopes, endpoint, enableProxy)
+	case "Gmail":
+		return NewGmailEmailProvider(clientSecret, host, port, sslMode, enableProxy)
 	default:
 		return NewSmtpEmailProvider(clientId, clientSecret, host, port, typ, sslMode, enableProxy)
 	}

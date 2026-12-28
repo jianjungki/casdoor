@@ -15,7 +15,7 @@
 import * as Setting from "@/lib/setting";
 
 export function getAgents(owner, page: any = "", pageSize: any = "", field: any = "", value: any = "", sortField: any = "", sortOrder: any = "") {
-  return fetch(`${Setting.ServerUrl}/api/get-agents?owner=${owner}&p=${page}&pageSize=${pageSize}&field=${field}&value=${value}&sortField=${sortField}&sortOrder=${sortOrder}`, {
+  return fetch(`${Setting.ServerUrl}/api/get-agents?owner=${owner}&p=${page}&pageSize=${pageSize}&field=${field}&value=${encodeURIComponent(value)}&sortField=${sortField}&sortOrder=${sortOrder}`, {
     method: "GET",
     credentials: "include",
   }).then(res => res.json());
@@ -61,5 +61,19 @@ export function deleteAgent(agent) {
       "Content-Type": "application/json",
     },
     body: JSON.stringify(newAgent),
+  }).then(res => res.json());
+}
+
+export function getAgentCalls(owner, name) {
+  return fetch(`${Setting.ServerUrl}/api/get-agent-calls?id=${owner}/${encodeURIComponent(name)}`, {
+    method: "GET",
+    credentials: "include",
+  }).then(res => res.json());
+}
+
+export function getAgentWebBotAuthKey(owner, name) {
+  return fetch(`${Setting.ServerUrl}/api/get-agent-web-bot-auth-key?id=${owner}/${encodeURIComponent(name)}`, {
+    method: "GET",
+    credentials: "include",
   }).then(res => res.json());
 }

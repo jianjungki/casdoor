@@ -141,6 +141,9 @@ func GetOwnerFromId(id string) string {
 
 func GetOwnerAndNameFromIdNoCheck(id string) (string, string) {
 	tokens := strings.SplitN(id, "/", 2)
+	if len(tokens) < 2 {
+		return id, ""
+	}
 	return tokens[0], tokens[1]
 }
 
@@ -289,10 +292,11 @@ func GetMaskedEmail(email string) string {
 }
 
 func maskString(str string) string {
-	if len(str) <= 2 {
+	runes := []rune(str)
+	if len(runes) <= 2 {
 		return str
 	} else {
-		return fmt.Sprintf("%c%s%c", str[0], strings.Repeat("*", len(str)-2), str[len(str)-1])
+		return fmt.Sprintf("%c%s%c", runes[0], strings.Repeat("*", len(runes)-2), runes[len(runes)-1])
 	}
 }
 

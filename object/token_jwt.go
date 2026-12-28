@@ -15,15 +15,47 @@
 package object
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
+	"hash"
 	"reflect"
 	"strings"
 	"time"
 
-	"github.com/casdoor/casdoor/conf"
+	"github.com/casdoor/casdoor/ee/gm"
 	"github.com/casdoor/casdoor/util"
+	"github.com/emmansun/gmsm/sm3"
 	"github.com/golang-jwt/jwt/v5"
 )
+
+// OidcIdTokenClaims are the ID token claims that depend on how the user signed in and on the
+// authorization response, see https://openid.net/specs/openid-connect-core-1_0.html#IDToken
+type OidcIdTokenClaims struct {
+	AuthTime *jwt.NumericDate `json:"auth_time,omitempty"`
+	AtHash   string           `json:"at_hash,omitempty"`
+	CHash    string           `json:"c_hash,omitempty"`
+	// the hashed Casdoor session id, the same "sid" as in the Back-Channel Logout token
+	Sid string `json:"sid,omitempty"`
+	// the RFC 8176 methods the user authenticated with at auth_time, see https://www.rfc-editor.org/rfc/rfc8176
+	Amr []string `json:"amr,omitempty"`
+}
+
+// ActClaim is the RFC 8693 "act" claim: the party (such as an AI agent) acting for the token's subject, with the
+// party it acts for in turn nested in its own "act"
+type ActClaim struct {
+	Sub      string    `json:"sub"`
+	ClientId string    `json:"client_id,omitempty"`
+	Agent    string    `json:"agent,omitempty"`
+	Act      *ActClaim `json:"act,omitempty"`
+}
 
 type Claims struct {
 	*User
@@ -32,11 +64,76 @@ type Claims struct {
 	Tag       string `json:"tag"`
 	Scope     string `json:"scope,omitempty"`
 	// the `azp` (Authorized Party) claim. Optional. See https://openid.net/specs/openid-connect-core-1_0.html#IDToken
-	Azp      string `json:"azp,omitempty"`
-	Provider string `json:"provider,omitempty"`
+	Azp      string    `json:"azp,omitempty"`
+	Provider string    `json:"provider,omitempty"`
+	Act      *ActClaim `json:"act,omitempty"`
+	// the RFC 9449 "cnf" claim of an access token bound to a DPoP key
+	Cnf *DPoPConfirmation `json:"cnf,omitempty"`
+	// the RFC 9396 authorization details that the user approved
+	AuthorizationDetails json.RawMessage `json:"authorization_details,omitempty"`
 
 	SigninMethod string `json:"signinMethod,omitempty"`
+	OidcIdTokenClaims
 	jwt.RegisteredClaims
+}
+
+// casdoorClaimNames are the claims Casdoor puts into tokens itself, a custom claim of another type under one of these names
+// still makes the token invalid
+var casdoorClaimNames = map[string]bool{
+	"iss": true, "sub": true, "aud": true, "exp": true, "nbf": true, "iat": true, "jti": true,
+	"tokenType": true, "nonce": true, "tag": true, "scope": true, "azp": true, "provider": true, "act": true, "cnf": true, "authorization_details": true,
+	"signinMethod": true, "auth_time": true, "amr": true, "at_hash": true, "c_hash": true, "sid": true,
+}
+
+// UnmarshalJSON accepts JWT-Custom tokens whose custom claims use the name of a user field with another type, such as
+// "roles" and "permissions" as lists of names: those become roles and permissions with only the name, other such claims
+// are left out of the parsed user
+func (c *Claims) UnmarshalJSON(data []byte) error {
+	type plainClaims Claims
+	err := json.Unmarshal(data, (*plainClaims)(c))
+	var typeErr *json.UnmarshalTypeError
+	if !errors.As(err, &typeErr) {
+		return err
+	}
+
+	raw := map[string]json.RawMessage{}
+	if json.Unmarshal(data, &raw) != nil {
+		return err
+	}
+
+	for _, name := range []string{"roles", "permissions"} {
+		var names []string
+		if json.Unmarshal(raw[name], &names) != nil {
+			continue
+		}
+
+		objects := []map[string]string{}
+		for _, n := range names {
+			objects = append(objects, map[string]string{"name": n})
+		}
+		raw[name], _ = json.Marshal(objects)
+	}
+
+	for range len(raw) + 1 {
+		data, err = json.Marshal(raw)
+		if err != nil {
+			return err
+		}
+
+		*c = Claims{}
+		err = json.Unmarshal(data, (*plainClaims)(c))
+		if !errors.As(err, &typeErr) {
+			return err
+		}
+
+		name, _, _ := strings.Cut(typeErr.Field, ".")
+		if casdoorClaimNames[name] || raw[name] == nil {
+			return err
+		}
+		delete(raw, name)
+	}
+
+	return err
 }
 
 type UserShort struct {
@@ -72,9 +169,6 @@ type UserWithoutThirdIdp struct {
 
 	Id                string   `xorm:"varchar(100) index" json:"id"`
 	Type              string   `xorm:"varchar(100)" json:"type"`
-	Password          string   `xorm:"varchar(150)" json:"password"`
-	PasswordSalt      string   `xorm:"varchar(100)" json:"passwordSalt"`
-	PasswordType      string   `xorm:"varchar(100)" json:"passwordType"`
 	DisplayName       string   `xorm:"varchar(100)" json:"displayName"`
 	FirstName         string   `xorm:"varchar(100)" json:"firstName"`
 	LastName          string   `xorm:"varchar(100)" json:"lastName"`
@@ -87,7 +181,7 @@ type UserWithoutThirdIdp struct {
 	CountryCode       string   `xorm:"varchar(6)" json:"countryCode"`
 	Region            string   `xorm:"varchar(100)" json:"region"`
 	Location          string   `xorm:"varchar(100)" json:"location"`
-	Address           []string `json:"address"`
+	Address           []string `json:"address,omitempty"`
 	Affiliation       string   `xorm:"varchar(100)" json:"affiliation"`
 	Title             string   `xorm:"varchar(100)" json:"title"`
 	IdCardType        string   `xorm:"varchar(100)" json:"idCardType"`
@@ -108,8 +202,6 @@ type UserWithoutThirdIdp struct {
 	IsForbidden       bool     `json:"isForbidden"`
 	IsDeleted         bool     `json:"isDeleted"`
 	SignupApplication string   `xorm:"varchar(100)" json:"signupApplication"`
-	Hash              string   `xorm:"varchar(100)" json:"hash"`
-	PreHash           string   `xorm:"varchar(100)" json:"preHash"`
 	RegisterType      string   `xorm:"varchar(100)" json:"registerType"`
 	RegisterSource    string   `xorm:"varchar(100)" json:"registerSource"`
 
@@ -131,11 +223,9 @@ type UserWithoutThirdIdp struct {
 	LastSigninIp   string `xorm:"varchar(100)" json:"lastSigninIp"`
 
 	// WebauthnCredentials []webauthn.Credential `xorm:"webauthnCredentials blob" json:"webauthnCredentials"`
-	PreferredMfaType string   `xorm:"varchar(100)" json:"preferredMfaType"`
-	RecoveryCodes    []string `xorm:"varchar(1000)" json:"recoveryCodes"`
-	TotpSecret       string   `xorm:"varchar(100)" json:"totpSecret"`
-	MfaPhoneEnabled  bool     `json:"mfaPhoneEnabled"`
-	MfaEmailEnabled  bool     `json:"mfaEmailEnabled"`
+	PreferredMfaType string `xorm:"varchar(100)" json:"preferredMfaType"`
+	MfaPhoneEnabled  bool   `json:"mfaPhoneEnabled"`
+	MfaEmailEnabled  bool   `json:"mfaEmailEnabled"`
 	// MultiFactorAuths    []*MfaProps           `xorm:"-" json:"multiFactorAuths,omitempty"`
 
 	Ldap       string            `xorm:"ldap varchar(100)" json:"ldap"`
@@ -147,41 +237,49 @@ type UserWithoutThirdIdp struct {
 
 	LastSigninWrongTime string `xorm:"varchar(100)" json:"lastSigninWrongTime"`
 	SigninWrongTimes    int    `json:"signinWrongTimes"`
-
-	ManagedAccounts []ManagedAccount `xorm:"managedAccounts blob" json:"managedAccounts"`
 }
 
 type ClaimsShort struct {
 	*UserShort
-	TokenType string `json:"tokenType,omitempty"`
-	Nonce     string `json:"nonce,omitempty"`
-	Scope     string `json:"scope,omitempty"`
-	Azp       string `json:"azp,omitempty"`
-	Provider  string `json:"provider,omitempty"`
+	TokenType string            `json:"tokenType,omitempty"`
+	Nonce     string            `json:"nonce,omitempty"`
+	Scope     string            `json:"scope,omitempty"`
+	Azp       string            `json:"azp,omitempty"`
+	Provider  string            `json:"provider,omitempty"`
+	Act       *ActClaim         `json:"act,omitempty"`
+	Cnf       *DPoPConfirmation `json:"cnf,omitempty"`
+
+	AuthorizationDetails json.RawMessage `json:"authorization_details,omitempty"`
 
 	SigninMethod string `json:"signinMethod,omitempty"`
+	OidcIdTokenClaims
 	jwt.RegisteredClaims
 }
 
 type OIDCAddress struct {
-	Formatted     string `json:"formatted"`
-	StreetAddress string `json:"street_address"`
-	Locality      string `json:"locality"`
-	Region        string `json:"region"`
-	PostalCode    string `json:"postal_code"`
-	Country       string `json:"country"`
+	Formatted     string `json:"formatted,omitempty"`
+	StreetAddress string `json:"street_address,omitempty"`
+	Locality      string `json:"locality,omitempty"`
+	Region        string `json:"region,omitempty"`
+	PostalCode    string `json:"postal_code,omitempty"`
+	Country       string `json:"country,omitempty"`
 }
 
 type ClaimsWithoutThirdIdp struct {
 	*UserWithoutThirdIdp
-	TokenType string `json:"tokenType,omitempty"`
-	Nonce     string `json:"nonce,omitempty"`
-	Tag       string `json:"tag"`
-	Scope     string `json:"scope,omitempty"`
-	Azp       string `json:"azp,omitempty"`
-	Provider  string `json:"provider,omitempty"`
+	TokenType string            `json:"tokenType,omitempty"`
+	Nonce     string            `json:"nonce,omitempty"`
+	Tag       string            `json:"tag"`
+	Scope     string            `json:"scope,omitempty"`
+	Azp       string            `json:"azp,omitempty"`
+	Provider  string            `json:"provider,omitempty"`
+	Act       *ActClaim         `json:"act,omitempty"`
+	Cnf       *DPoPConfirmation `json:"cnf,omitempty"`
+
+	AuthorizationDetails json.RawMessage `json:"authorization_details,omitempty"`
 
 	SigninMethod string `json:"signinMethod,omitempty"`
+	OidcIdTokenClaims
 	jwt.RegisteredClaims
 }
 
@@ -215,6 +313,15 @@ func getStandardUser(user *User) *UserStandard {
 	return res
 }
 
+func getNonEmptyAddress(address []string) []string {
+	for _, line := range address {
+		if strings.TrimSpace(line) != "" {
+			return address
+		}
+	}
+	return nil
+}
+
 func getUserWithoutThirdIdp(user *User) *UserWithoutThirdIdp {
 	res := &UserWithoutThirdIdp{
 		Owner:       user.Owner,
@@ -225,9 +332,6 @@ func getUserWithoutThirdIdp(user *User) *UserWithoutThirdIdp {
 
 		Id:                user.Id,
 		Type:              user.Type,
-		Password:          user.Password,
-		PasswordSalt:      user.PasswordSalt,
-		PasswordType:      user.PasswordType,
 		DisplayName:       user.DisplayName,
 		FirstName:         user.FirstName,
 		LastName:          user.LastName,
@@ -240,7 +344,7 @@ func getUserWithoutThirdIdp(user *User) *UserWithoutThirdIdp {
 		CountryCode:       user.CountryCode,
 		Region:            user.Region,
 		Location:          user.Location,
-		Address:           user.Address,
+		Address:           getNonEmptyAddress(user.Address),
 		Affiliation:       user.Affiliation,
 		Title:             user.Title,
 		IdCardType:        user.IdCardType,
@@ -261,8 +365,6 @@ func getUserWithoutThirdIdp(user *User) *UserWithoutThirdIdp {
 		IsForbidden:       user.IsForbidden,
 		IsDeleted:         user.IsDeleted,
 		SignupApplication: user.SignupApplication,
-		Hash:              user.Hash,
-		PreHash:           user.PreHash,
 		RegisterType:      user.RegisterType,
 		RegisterSource:    user.RegisterSource,
 
@@ -284,13 +386,11 @@ func getUserWithoutThirdIdp(user *User) *UserWithoutThirdIdp {
 		LastSigninIp:   user.LastSigninIp,
 
 		PreferredMfaType: user.PreferredMfaType,
-		RecoveryCodes:    user.RecoveryCodes,
-		TotpSecret:       user.TotpSecret,
 		MfaPhoneEnabled:  user.MfaPhoneEnabled,
 		MfaEmailEnabled:  user.MfaEmailEnabled,
 
 		Ldap:       user.Ldap,
-		Properties: user.Properties,
+		Properties: getTokenProperties(user.Properties),
 
 		Roles:       user.Roles,
 		Permissions: user.Permissions,
@@ -298,23 +398,45 @@ func getUserWithoutThirdIdp(user *User) *UserWithoutThirdIdp {
 
 		LastSigninWrongTime: user.LastSigninWrongTime,
 		SigninWrongTimes:    user.SigninWrongTimes,
-
-		ManagedAccounts: user.ManagedAccounts,
 	}
 
 	return res
 }
 
+func isOAuthTokenProperty(key string) bool {
+	return strings.HasPrefix(key, "oauth_") && (strings.HasSuffix(key, "_accessToken") || strings.HasSuffix(key, "_refreshToken"))
+}
+
+func getTokenProperties(properties map[string]string) map[string]string {
+	if properties == nil {
+		return nil
+	}
+
+	res := make(map[string]string, len(properties))
+	for key, value := range properties {
+		if isOAuthTokenProperty(key) {
+			continue
+		}
+		res[key] = value
+	}
+	return res
+}
+
 func getShortClaims(claims Claims) ClaimsShort {
 	res := ClaimsShort{
-		UserShort:        getShortUser(claims.User),
-		TokenType:        claims.TokenType,
-		Nonce:            claims.Nonce,
-		Scope:            claims.Scope,
-		RegisteredClaims: claims.RegisteredClaims,
-		Azp:              claims.Azp,
-		SigninMethod:     claims.SigninMethod,
-		Provider:         claims.Provider,
+		UserShort:         getShortUser(claims.User),
+		TokenType:         claims.TokenType,
+		Nonce:             claims.Nonce,
+		Scope:             claims.Scope,
+		RegisteredClaims:  claims.RegisteredClaims,
+		Azp:               claims.Azp,
+		SigninMethod:      claims.SigninMethod,
+		Provider:          claims.Provider,
+		Act:               claims.Act,
+		Cnf:               claims.Cnf,
+		OidcIdTokenClaims: claims.OidcIdTokenClaims,
+
+		AuthorizationDetails: claims.AuthorizationDetails,
 	}
 	return res
 }
@@ -330,6 +452,11 @@ func getClaimsWithoutThirdIdp(claims Claims) ClaimsWithoutThirdIdp {
 		Azp:                 claims.Azp,
 		SigninMethod:        claims.SigninMethod,
 		Provider:            claims.Provider,
+		Act:                 claims.Act,
+		Cnf:                 claims.Cnf,
+		OidcIdTokenClaims:   claims.OidcIdTokenClaims,
+
+		AuthorizationDetails: claims.AuthorizationDetails,
 	}
 	return res
 }
@@ -378,6 +505,15 @@ func getUserFieldValue(user *User, fieldName string) (interface{}, bool) {
 	return nil, false
 }
 
+func getRefreshClaimsCustom(claims Claims, tokenField []string, tokenAttributes []*JwtItem, refreshExpireTime time.Time) jwt.MapClaims {
+	res := getClaimsCustom(claims, tokenField, tokenAttributes)
+	res["exp"] = jwt.NewNumericDate(refreshExpireTime)
+	// overwrite the "access-token" set by getClaimsCustom(), so that the refresh token
+	// can't be used as an access token
+	res["tokenType"] = "refresh-token"
+	return res
+}
+
 func getClaimsCustom(claims Claims, tokenField []string, tokenAttributes []*JwtItem) jwt.MapClaims {
 	res := make(jwt.MapClaims)
 
@@ -395,9 +531,31 @@ func getClaimsCustom(claims Claims, tokenField []string, tokenAttributes []*JwtI
 	// Always include tokenType (essential metadata)
 	res["tokenType"] = claims.TokenType
 
+	if claims.AuthTime != nil {
+		res["auth_time"] = claims.AuthTime
+	}
+	if claims.AtHash != "" {
+		res["at_hash"] = claims.AtHash
+	}
+	if claims.CHash != "" {
+		res["c_hash"] = claims.CHash
+	}
+	if claims.Sid != "" {
+		res["sid"] = claims.Sid
+	}
+
 	// Always include azp if present (authorized party)
 	if claims.Azp != "" {
 		res["azp"] = claims.Azp
+	}
+	if claims.Act != nil {
+		res["act"] = claims.Act
+	}
+	if claims.Cnf != nil {
+		res["cnf"] = claims.Cnf
+	}
+	if len(claims.AuthorizationDetails) != 0 {
+		res["authorization_details"] = claims.AuthorizationDetails
 	}
 
 	// Always include nonce and scope as they are built-in OAuth/OIDC fields (even if empty)
@@ -453,19 +611,38 @@ func getClaimsCustom(claims Claims, tokenField []string, tokenAttributes []*JwtI
 		}
 	}
 
+	for name, value := range getTokenAttributeClaims(claims.User, tokenAttributes) {
+		res[name] = value
+	}
+
+	// how and when the user authenticated comes from the sign-in, no configured claim replaces it
+	delete(res, "auth_time")
+	delete(res, "amr")
+	if claims.AuthTime != nil {
+		res["auth_time"] = claims.AuthTime
+	}
+	if len(claims.Amr) != 0 {
+		res["amr"] = claims.Amr
+	}
+
+	return res
+}
+
+func getTokenAttributeClaims(user *User, tokenAttributes []*JwtItem) map[string]interface{} {
+	res := map[string]interface{}{}
 	for _, item := range tokenAttributes {
 		var value interface{}
 
 		// If Category is "Existing Field", get the actual field value from the user
 		if item.Category == "Existing Field" {
-			fieldValue, found := getUserFieldValue(claims.User, item.Value)
+			fieldValue, found := getUserFieldValue(user, item.Value)
 			if !found {
 				continue
 			}
 			value = fieldValue
 		} else {
 			// Default behavior: use replaceAttributeValue for "Static Value" or empty category
-			valueList := replaceAttributeValue(claims.User, item.Value)
+			valueList := replaceAttributeValue(user, item.Value)
 			if len(valueList) == 0 {
 				continue
 			}
@@ -483,8 +660,36 @@ func getClaimsCustom(claims Claims, tokenField []string, tokenAttributes []*JwtI
 	return res
 }
 
-func refineUser(user *User) *User {
+func clearUserSecrets(user *User) {
 	user.Password = ""
+	user.PasswordSalt = ""
+	user.Hash = ""
+	user.PreHash = ""
+	user.TotpSecret = ""
+	user.RecoveryCodes = nil
+	user.FaceIds = nil
+
+	if user.ManagedAccounts != nil {
+		managedAccounts := make([]ManagedAccount, len(user.ManagedAccounts))
+		for i, account := range user.ManagedAccounts {
+			account.Password = ""
+			managedAccounts[i] = account
+		}
+		user.ManagedAccounts = managedAccounts
+	}
+
+	if user.MfaAccounts != nil {
+		mfaAccounts := make([]MfaAccount, len(user.MfaAccounts))
+		for i, account := range user.MfaAccounts {
+			account.SecretKey = ""
+			mfaAccounts[i] = account
+		}
+		user.MfaAccounts = mfaAccounts
+	}
+}
+
+func refineUser(user *User) *User {
+	clearUserSecrets(user)
 
 	if user.Address == nil {
 		user.Address = []string{}
@@ -505,25 +710,98 @@ func refineUser(user *User) *User {
 	return user
 }
 
-func generateJwtToken(application *Application, user *User, provider string, signinMethod string, nonce string, scope string, resource string, host string) (string, string, string, error) {
+// getTokenUser shapes the claims from a copy, so that refineUser() does not clear the
+// password of the user object the caller keeps using
+func getTokenUser(application *Application, user *User) (*User, error) {
+	userCopy := *user
+	groups, err := userCopy.GetGroupsForToken(application)
+	if err != nil {
+		return nil, err
+	}
+	userCopy.Groups = groups
+	return refineUser(&userCopy), nil
+}
+
+// jwtTokenOptions carries what the ID token has to say about the authorization request
+type jwtTokenOptions struct {
+	// AuthTime is when the user last entered credentials, 0 if unknown
+	AuthTime int64
+	// Amr is the RFC 8176 methods the user authenticated with at AuthTime, empty if unknown
+	Amr []string
+	// Code is the authorization code returned together with the ID token, for its c_hash
+	Code string
+	// WithAtHash adds the at_hash of the access token issued together with the ID token
+	WithAtHash bool
+	// RefreshScope is the scope of the grant when a refresh asks for a narrower access token
+	RefreshScope string
+	// SessionId is the Beego session id the tokens are minted under, its hash is the "sid" of the ID token
+	SessionId string
+	// Actor is the RFC 8693 "act" claim of the access and refresh tokens
+	Actor *ActClaim
+	// DPoPJkt is the thumbprint of the DPoP key the access token is bound to, its RFC 9449 "cnf" claim
+	DPoPJkt string
+	// AuthorizationDetails is the RFC 9396 claim of the access token, what the user approved
+	AuthorizationDetails json.RawMessage
+	// ExpiresIn shortens the lifetime of the access token to this many seconds, 0 for the lifetime of the application
+	ExpiresIn int
+}
+
+// getNumericDateUnix returns the Unix time of a claim, 0 if it is absent
+func getNumericDateUnix(date *jwt.NumericDate) int64 {
+	if date == nil {
+		return 0
+	}
+	return date.Unix()
+}
+
+// getOidcHash returns the left-most half of the hash of value, base64url encoded, using the hash
+// algorithm of the JWS signing algorithm, as required for at_hash and c_hash
+func getOidcHash(value string, method jwt.SigningMethod) string {
+	var h hash.Hash
+	switch method.Alg() {
+	case "RS384", "ES384", "PS384", "HS384":
+		h = sha512.New384()
+	case "RS512", "ES512", "PS512", "HS512":
+		h = sha512.New()
+	case gm.Alg:
+		h = sm3.New()
+	default:
+		if IsPqcAlgorithm(method.Alg()) {
+			h = getPqcOidcHash(method.Alg())
+			break
+		}
+		h = sha256.New()
+	}
+	h.Write([]byte(value))
+	sum := h.Sum(nil)
+	return base64.RawURLEncoding.EncodeToString(sum[:len(sum)/2])
+}
+
+func generateJwtToken(application *Application, user *User, provider string, signinMethod string, nonce string, scope string, resource string, host string) (string, string, string, string, error) {
+	return generateJwtTokenWithOptions(application, user, provider, signinMethod, nonce, scope, resource, host, jwtTokenOptions{})
+}
+
+func generateJwtTokenWithOptions(application *Application, user *User, provider string, signinMethod string, nonce string, scope string, resource string, host string, options jwtTokenOptions) (string, string, string, string, error) {
 	nowTime := time.Now()
 	expireTime := nowTime.Add(time.Duration(application.ExpireInHours * float64(time.Hour)))
 	refreshExpireTime := nowTime.Add(time.Duration(application.RefreshExpireInHours * float64(time.Hour)))
 	if application.RefreshExpireInHours == 0 {
 		refreshExpireTime = expireTime
 	}
-
-	if conf.GetConfigBool("useGroupPathInToken") {
-		groupPath, err := user.GetUserFullGroupPath()
-		if err != nil {
-			return "", "", "", err
-		}
-
-		user.Groups = groupPath
+	if options.ExpiresIn > 0 && nowTime.Add(time.Duration(options.ExpiresIn)*time.Second).Before(expireTime) {
+		expireTime = nowTime.Add(time.Duration(options.ExpiresIn) * time.Second)
+		refreshExpireTime = expireTime
 	}
-	user = refineUser(user)
 
-	_, originBackend := getOriginFromHost(host)
+	user, err := getTokenUser(application, user)
+	if err != nil {
+		return "", "", "", "", err
+	}
+
+	issuer, err := GetOidcIssuerByApplication(host, application)
+	if err != nil {
+		return "", "", "", "", err
+	}
 
 	name := util.GenerateId()
 	jti := util.GetId(application.Owner, name)
@@ -539,7 +817,7 @@ func generateJwtToken(application *Application, user *User, provider string, sig
 		Provider:     provider,
 		SigninMethod: signinMethod,
 		RegisteredClaims: jwt.RegisteredClaims{
-			Issuer:    originBackend,
+			Issuer:    issuer,
 			Subject:   user.Id,
 			Audience:  []string{application.ClientId},
 			ExpiresAt: jwt.NewNumericDate(expireTime),
@@ -549,111 +827,160 @@ func generateJwtToken(application *Application, user *User, provider string, sig
 		},
 	}
 
+	if options.AuthTime > 0 {
+		claims.AuthTime = jwt.NewNumericDate(time.Unix(options.AuthTime, 0))
+	}
+	claims.Amr = options.Amr
+
+	// a URL client_id is kept as it is, the client checks it
+	if application.IsShared && !IsClientIdMetadataUrl(application.ClientId) {
+		claims.Audience = []string{application.ClientId + "-org-" + user.Owner}
+	}
+
+	// the ID token is its own JWT so that it can't be replayed as the access token (RFC 8725 3.12),
+	// and its audience stays the client even when an RFC 8707 resource retargets the access token
+	idClaims := claims
+	idClaims.TokenType = "id-token"
+	idClaims.ID = util.GetId(application.Owner, util.GenerateId())
+	if options.SessionId != "" {
+		idClaims.Sid = GetSessionIdHash(options.SessionId)
+	}
+
 	// RFC 8707: Use resource as audience when provided
 	if resource != "" {
 		claims.Audience = []string{resource}
-	} else if application.IsShared {
-		claims.Audience = []string{application.ClientId + "-org-" + user.Owner}
+	}
+
+	// RFC 8693: only the access token and the refresh token say who acts for the user, the ID token is about the user
+	claims.Act = options.Actor
+	claims.AuthorizationDetails = options.AuthorizationDetails
+
+	// RFC 6749 section 6: the refresh token keeps the scope of the grant
+	refreshClaims := claims
+	refreshClaims.TokenType = "refresh-token"
+	refreshClaims.ExpiresAt = jwt.NewNumericDate(refreshExpireTime)
+	if options.RefreshScope != "" {
+		refreshClaims.Scope = options.RefreshScope
+	}
+
+	if options.DPoPJkt != "" {
+		claims.Cnf = &DPoPConfirmation{JKT: options.DPoPJkt}
 	}
 
 	var token *jwt.Token
 	var refreshToken *jwt.Token
+	// the ID token is created once the access token is signed, its at_hash depends on it
+	var newIdToken func() *jwt.Token
 
 	if application.TokenFormat == "" {
 		application.TokenFormat = "JWT"
 	}
 
-	var jwtMethod jwt.SigningMethod
-
-	if application.TokenSigningMethod == "RS256" {
-		jwtMethod = jwt.SigningMethodRS256
-	} else if application.TokenSigningMethod == "RS512" {
-		jwtMethod = jwt.SigningMethodRS512
-	} else if application.TokenSigningMethod == "ES256" {
-		jwtMethod = jwt.SigningMethodES256
-	} else if application.TokenSigningMethod == "ES512" {
-		jwtMethod = jwt.SigningMethodES512
-	} else if application.TokenSigningMethod == "ES384" {
-		jwtMethod = jwt.SigningMethodES384
-	} else {
-		jwtMethod = jwt.SigningMethodRS256
-	}
+	signingApplication := getSigningApplication(application, user.Owner)
+	jwtMethod := getAppTokenSigningMethod(application, signingApplication)
 
 	// the JWT token length in "JWT-Empty" mode will be very short, as User object only has two properties: owner and name
 	if application.TokenFormat == "JWT" {
-		claimsWithoutThirdIdp := getClaimsWithoutThirdIdp(claims)
-
-		token = jwt.NewWithClaims(jwtMethod, claimsWithoutThirdIdp)
-		claimsWithoutThirdIdp.ExpiresAt = jwt.NewNumericDate(refreshExpireTime)
-		claimsWithoutThirdIdp.TokenType = "refresh-token"
-		refreshToken = jwt.NewWithClaims(jwtMethod, claimsWithoutThirdIdp)
+		token = jwt.NewWithClaims(jwtMethod, getClaimsWithoutThirdIdp(claims))
+		newIdToken = func() *jwt.Token { return jwt.NewWithClaims(jwtMethod, getClaimsWithoutThirdIdp(idClaims)) }
+		refreshToken = jwt.NewWithClaims(jwtMethod, getClaimsWithoutThirdIdp(refreshClaims))
 	} else if application.TokenFormat == "JWT-Empty" {
-		claimsShort := getShortClaims(claims)
-
-		token = jwt.NewWithClaims(jwtMethod, claimsShort)
-		claimsShort.ExpiresAt = jwt.NewNumericDate(refreshExpireTime)
-		claimsShort.TokenType = "refresh-token"
-		refreshToken = jwt.NewWithClaims(jwtMethod, claimsShort)
+		token = jwt.NewWithClaims(jwtMethod, getShortClaims(claims))
+		newIdToken = func() *jwt.Token { return jwt.NewWithClaims(jwtMethod, getShortClaims(idClaims)) }
+		refreshToken = jwt.NewWithClaims(jwtMethod, getShortClaims(refreshClaims))
 	} else if application.TokenFormat == "JWT-Custom" {
-		claimsCustom := getClaimsCustom(claims, application.TokenFields, application.TokenAttributes)
-
-		token = jwt.NewWithClaims(jwtMethod, claimsCustom)
-		refreshClaims := getClaimsCustom(claims, application.TokenFields, application.TokenAttributes)
-		refreshClaims["exp"] = jwt.NewNumericDate(refreshExpireTime)
-		refreshClaims["TokenType"] = "refresh-token"
-		refreshToken = jwt.NewWithClaims(jwtMethod, refreshClaims)
+		token = jwt.NewWithClaims(jwtMethod, getClaimsCustom(claims, application.TokenFields, application.TokenAttributes))
+		newIdToken = func() *jwt.Token {
+			return jwt.NewWithClaims(jwtMethod, getClaimsCustom(idClaims, application.TokenFields, application.TokenAttributes))
+		}
+		refreshToken = jwt.NewWithClaims(jwtMethod, getRefreshClaimsCustom(refreshClaims, application.TokenFields, application.TokenAttributes, refreshExpireTime))
 	} else if application.TokenFormat == "JWT-Standard" {
-		claimsStandard := getStandardClaims(claims)
-
-		token = jwt.NewWithClaims(jwtMethod, claimsStandard)
-		claimsStandard.ExpiresAt = jwt.NewNumericDate(refreshExpireTime)
-		claimsStandard.TokenType = "refresh-token"
-		refreshToken = jwt.NewWithClaims(jwtMethod, claimsStandard)
+		token = jwt.NewWithClaims(jwtMethod, getStandardClaims(claims))
+		newIdToken = func() *jwt.Token { return jwt.NewWithClaims(jwtMethod, getStandardClaims(idClaims)) }
+		refreshToken = jwt.NewWithClaims(jwtMethod, getStandardClaims(refreshClaims))
 	} else {
-		return "", "", "", fmt.Errorf("unknown application TokenFormat: %s", application.TokenFormat)
+		return "", "", "", "", fmt.Errorf("unknown application TokenFormat: %s", application.TokenFormat)
 	}
 
-	cert, err := getCertByApplication(application)
+	flowClaims, err := getFlowTokenClaims(application, user, scope)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", "", err
+	}
+	if len(flowClaims) > 0 {
+		token.Claims = mergeFlowClaims(token.Claims, flowClaims)
+		newIdTokenWithoutFlows := newIdToken
+		newIdToken = func() *jwt.Token {
+			idToken := newIdTokenWithoutFlows()
+			idToken.Claims = mergeFlowClaims(idToken.Claims, flowClaims)
+			return idToken
+		}
+	}
+
+	cert, err := GetCertByApplication(signingApplication)
+	if err != nil {
+		return "", "", "", "", err
 	}
 
 	if cert == nil {
-		if application.Cert == "" {
-			return "", "", "", fmt.Errorf("The cert field of the application \"%s\" should not be empty", application.GetId())
+		if signingApplication.Cert == "" {
+			return "", "", "", "", fmt.Errorf("The cert field of the application \"%s\" should not be empty", application.GetId())
 		} else {
-			return "", "", "", fmt.Errorf("The cert \"%s\" does not exist", application.Cert)
+			return "", "", "", "", fmt.Errorf("The cert \"%s\" does not exist", signingApplication.Cert)
 		}
 	}
 
 	var (
 		tokenString        string
 		refreshTokenString string
+		idTokenString      string
 		key                interface{}
 	)
 
-	if strings.Contains(application.TokenSigningMethod, "RS") || application.TokenSigningMethod == "" {
-		// RSA private key
-		key, err = jwt.ParseRSAPrivateKeyFromPEM([]byte(cert.PrivateKey))
-	} else if strings.Contains(application.TokenSigningMethod, "ES") {
-		// ES private key
-		key, err = jwt.ParseECPrivateKeyFromPEM([]byte(cert.PrivateKey))
-	} else if strings.Contains(application.TokenSigningMethod, "Ed") {
-		// Ed private key
-		key, err = jwt.ParseEdPrivateKeyFromPEM([]byte(cert.PrivateKey))
-	}
+	key, err = getAppTokenSigningKey(jwtMethod, application, cert)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", "", err
 	}
 
-	token.Header["kid"] = cert.Name
-	tokenString, err = token.SignedString(key)
+	setAppTokenKeyId(token, cert)
+	tokenString, err = signJwtToken(token, key)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", "", err
 	}
-	refreshTokenString, err = refreshToken.SignedString(key)
+	refreshTokenString, err = signJwtToken(refreshToken, key)
+	if err != nil {
+		return "", "", "", "", err
+	}
 
-	return tokenString, refreshTokenString, name, err
+	if options.Code != "" {
+		idClaims.CHash = getOidcHash(options.Code, jwtMethod)
+	}
+	if options.WithAtHash {
+		idClaims.AtHash = getOidcHash(tokenString, jwtMethod)
+	}
+	idToken := newIdToken()
+	setAppTokenKeyId(idToken, cert)
+	idTokenString, err = signJwtToken(idToken, key)
+
+	return tokenString, refreshTokenString, idTokenString, name, err
+}
+
+func GetJwtSigningMethod(application *Application) jwt.SigningMethod {
+	switch application.TokenSigningMethod {
+	case "RS512":
+		return jwt.SigningMethodRS512
+	case "ES256":
+		return jwt.SigningMethodES256
+	case "ES384":
+		return jwt.SigningMethodES384
+	case "ES512":
+		return jwt.SigningMethodES512
+	case gm.Alg:
+		return gm.SigningMethodSm2
+	}
+	if method, ok := pqcSigningMethods[application.TokenSigningMethod]; ok {
+		return method
+	}
+	return jwt.SigningMethodRS256
 }
 
 func ParseJwtTokenWithoutValidation(token string) (*jwt.Token, error) {
@@ -676,16 +1003,9 @@ func ParseJwtToken(token string, cert *Cert) (*Claims, error) {
 			return nil, fmt.Errorf("the certificate field should not be empty for the cert: %v", cert)
 		}
 
-		if _, ok := token.Method.(*jwt.SigningMethodRSA); ok {
-			// RSA certificate
-			certificate, err = jwt.ParseRSAPublicKeyFromPEM([]byte(cert.Certificate))
-		} else if _, ok := token.Method.(*jwt.SigningMethodECDSA); ok {
-			// ES certificate
-			certificate, err = jwt.ParseECPublicKeyFromPEM([]byte(cert.Certificate))
-		} else {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-		}
-
+		kid, _ := token.Header["kid"].(string)
+		publicKey := cert.getCertificateByKeyId(kid)
+		certificate, err = getJwtVerifyKey(token, publicKey)
 		if err != nil {
 			return nil, err
 		}
@@ -708,10 +1028,103 @@ func ParseJwtToken(token string, cert *Cert) (*Claims, error) {
 }
 
 func ParseJwtTokenByApplication(token string, application *Application) (*Claims, error) {
-	cert, err := getCertByApplication(application)
+	cert, err := getCertByApplicationOfToken(application, token)
 	if err != nil {
 		return nil, err
 	}
 
-	return ParseJwtToken(token, cert)
+	return parseJwtTokenOfApplication(token, application, cert)
+}
+
+// parseJwtTokenOfApplication verifies a token an application uses itself, with its client secret when it is signed with HMAC
+func parseJwtTokenOfApplication(token string, application *Application, cert *Cert) (*Claims, error) {
+	if !isHmacJwtToken(token) {
+		return ParseJwtToken(token, cert)
+	}
+
+	t, err := parseHmacJwtToken(token, application, &Claims{})
+	if err != nil {
+		return nil, err
+	}
+	claims := t.Claims.(*Claims)
+	if claims.User == nil {
+		claims.User = &User{}
+	}
+	return claims, nil
+}
+
+// ParseJwtSigningKey parses the private key of a cert for the signing method of a token
+func ParseJwtSigningKey(method jwt.SigningMethod, cert *Cert) (interface{}, error) {
+	privateKey := cert.PrivateKey
+	switch method.(type) {
+	case *jwt.SigningMethodECDSA:
+		return jwt.ParseECPrivateKeyFromPEM([]byte(privateKey))
+	case *jwt.SigningMethodEd25519:
+		return jwt.ParseEdPrivateKeyFromPEM([]byte(privateKey))
+	case *jwt.SigningMethodRSA, *jwt.SigningMethodRSAPSS:
+		return jwt.ParseRSAPrivateKeyFromPEM([]byte(privateKey))
+	case *signingMethodPqc:
+		key, err := ParsePqcPrivateKey(privateKey)
+		if err != nil {
+			return nil, err
+		}
+		if key.Alg != method.Alg() {
+			return nil, fmt.Errorf("the cert has a %s key, not %s", key.Alg, method.Alg())
+		}
+		return key, nil
+	}
+	return nil, fmt.Errorf("unexpected signing method: %s", method.Alg())
+}
+
+// ParseJwtVerifyKey parses the certificate of a cert for the signing method of a token being verified
+func ParseJwtVerifyKey(token *jwt.Token, certificate string) (interface{}, error) {
+	switch token.Method.(type) {
+	case *jwt.SigningMethodRSA, *jwt.SigningMethodRSAPSS:
+		return jwt.ParseRSAPublicKeyFromPEM([]byte(certificate))
+	case *jwt.SigningMethodECDSA:
+		return jwt.ParseECPublicKeyFromPEM([]byte(certificate))
+	case *jwt.SigningMethodEd25519:
+		return parseEdPublicKeyFromPem(certificate)
+	case *signingMethodPqc:
+		return ParsePqcPublicKey(certificate)
+	}
+	return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
+}
+
+// parseEdPublicKeyFromPem takes the Ed25519 public key from a certificate, or from a PEM public key
+func parseEdPublicKeyFromPem(certificate string) (interface{}, error) {
+	block, _ := pem.Decode([]byte(certificate))
+	if block == nil || block.Type != "CERTIFICATE" {
+		return jwt.ParseEdPublicKeyFromPEM([]byte(certificate))
+	}
+
+	parsedCertificate, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	publicKey, ok := parsedCertificate.PublicKey.(ed25519.PublicKey)
+	if !ok {
+		return nil, fmt.Errorf("the certificate has no Ed25519 public key")
+	}
+	return publicKey, nil
+}
+
+// mergeFlowClaims adds the claims of the pre-token flows to the claims of a token, the claims Casdoor sets win
+func mergeFlowClaims(claims jwt.Claims, extra map[string]interface{}) jwt.Claims {
+	data, err := json.Marshal(claims)
+	if err != nil {
+		return claims
+	}
+	res := jwt.MapClaims{}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err = decoder.Decode(&res); err != nil {
+		return claims
+	}
+	for key, value := range extra {
+		if _, ok := res[key]; !ok {
+			res[key] = value
+		}
+	}
+	return res
 }

@@ -16,7 +16,6 @@ package controllers
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -213,6 +212,14 @@ func (c *ApiController) SendVerificationCode() {
 		return
 	}
 
+	// the codes and magic links of a shared application of a URL client_id go out with the organization's
+	// providers and sign-in methods, as its sign-in page showed them
+	application, err = object.GetSigninApplicationOfOrganization(application, application.Organization)
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+
 	// Check if "Forgot password?" signin item is visible when using forget verification
 	if vform.Method == ForgetVerification {
 		isForgotPasswordEnabled := false
@@ -256,19 +263,18 @@ func (c *ApiController) SendVerificationCode() {
 		}
 
 		if user.IsForbidden {
-			c.ResponseError(c.T("check:The user is forbidden to sign in, please contact the administrator"))
+			c.ResponseError(object.GetUserForbiddenMessage(user, c.GetAcceptLanguage()))
 			return
 		}
-	} else if mfaUserSession := c.getMfaUserSession(); mfaUserSession != "" {
+	} else if mfaUserSession := c.GetMfaUserSession(); mfaUserSession != "" {
 		// mfaUserSession != "", means method is MfaAuthVerification
 		user, err = object.GetUser(mfaUserSession)
 		if err != nil {
 			c.ResponseError(err.Error())
 			return
 		}
-	} else if vform.Method == ResetVerification {
-		// For reset verification, get the current logged-in user
-		user = c.getCurrentUser()
+	} else if vform.Method == ResetVerification || vform.Method == MfaSetupVerification {
+		user = c.GetCurrentUser()
 	} else if vform.Method == LoginVerification || vform.Method == MagicLinkVerification {
 		// For login verification, try to find user by email/phone for CAPTCHA check
 		// This is a preliminary lookup; the actual validation happens later in the switch statement
@@ -281,7 +287,7 @@ func (c *ApiController) SendVerificationCode() {
 		} else if vform.Type == object.VerifyTypePhone {
 			// Prefer resolving the user directly by phone, consistent with the later login switch,
 			// so that Dynamic CAPTCHA is not skipped due to missing/invalid country code.
-			user, err = object.GetUserByPhone(organization.Name, vform.Dest)
+			user, err = object.GetUserByPhoneWithCountryCode(organization.Name, vform.Dest, vform.CountryCode)
 			if err != nil {
 				c.ResponseError(err.Error())
 				return
@@ -310,7 +316,7 @@ func (c *ApiController) SendVerificationCode() {
 
 	// Only verify CAPTCHA if it should be enabled
 	if enableCaptcha {
-		captchaProvider, err := object.GetCaptchaProviderByApplication(vform.ApplicationId, "false", c.GetAcceptLanguage())
+		captchaProvider, err := object.GetCaptchaProviderByApplicationObject(application, c.GetAcceptLanguage())
 		if err != nil {
 			c.ResponseError(err.Error())
 			return
@@ -327,7 +333,7 @@ func (c *ApiController) SendVerificationCode() {
 			}
 
 			if vform.CaptchaType != "none" {
-				if captchaService := captcha.GetCaptchaProvider(vform.CaptchaType); captchaService == nil {
+				if captchaService := captcha.GetCaptchaProvider(vform.CaptchaType, captchaProvider.Endpoint); captchaService == nil {
 					c.ResponseError(c.T("general:don't support captchaProvider: ") + vform.CaptchaType)
 					return
 				} else if isHuman, err := captchaService.VerifyCaptcha(vform.CaptchaToken, captchaProvider.ClientId, vform.ClientSecret, captchaProvider.ClientId2); err != nil {
@@ -341,7 +347,7 @@ func (c *ApiController) SendVerificationCode() {
 		}
 	}
 
-	sendResp := errors.New("invalid dest type")
+	sendResp := fmt.Errorf("the verification type: %q is invalid, it should be %q or %q", vform.Type, object.VerifyTypeEmail, object.VerifyTypePhone)
 	var provider *object.Provider
 
 	switch vform.Type {
@@ -352,6 +358,18 @@ func (c *ApiController) SendVerificationCode() {
 		}
 
 		if vform.Method == SignupVerification && object.HasUserByField(organization.Name, "email", strings.ToLower(vform.Dest)) {
+			c.ResponseError(c.T("check:Email already exists"))
+			return
+		}
+
+		if vform.Method == SignupVerification {
+			if msg := object.CheckSignupEmailDomain(organization, vform.Dest, c.GetAcceptLanguage()); msg != "" {
+				c.ResponseError(msg)
+				return
+			}
+		}
+
+		if vform.Method == ResetVerification && !isUserDestMergeable(user, object.VerifyTypeEmail, vform.Dest, "") {
 			c.ResponseError(c.T("check:Email already exists"))
 			return
 		}
@@ -367,8 +385,22 @@ func (c *ApiController) SendVerificationCode() {
 				return
 			}
 
-			if user == nil {
+			// the verification code grant of a native app signs the address up with the code, and
+			// so does the signup page after a sign-in with it
+			if user == nil && (vform.Method == ForgetVerification || !application.IsVerificationCodeSignupEnabled(object.VerifyTypeEmail) && !application.IsCodeSigninSignupEnabled(object.VerifyTypeEmail)) {
 				c.ResponseError(c.T("verification:the user does not exist, please sign up first"))
+				return
+			}
+
+			if user == nil {
+				if msg := object.CheckSignupEmailDomain(organization, vform.Dest, c.GetAcceptLanguage()); msg != "" {
+					c.ResponseError(msg)
+					return
+				}
+			}
+
+			if vform.Method == LoginVerification && !application.IsCodeSigninAllowedForUser(user) {
+				c.ResponseError(c.T("auth:Signing in with a verification code or a magic link is not enabled for your account"))
 				return
 			}
 
@@ -402,18 +434,26 @@ func (c *ApiController) SendVerificationCode() {
 					c.ResponseError(err.Error())
 					return
 				}
+
+				if msg := object.CheckSignupEmailDomain(organization, vform.Dest, c.GetAcceptLanguage()); msg != "" {
+					c.ResponseError(msg)
+					return
+				}
+			} else if !application.IsCodeSigninAllowedForUser(user) {
+				c.ResponseError(c.T("auth:Signing in with a verification code or a magic link is not enabled for your account"))
+				return
 			} else if user.IsDeleted || user.IsForbidden {
-				c.ResponseError(c.T("check:The user is forbidden to sign in, please contact the administrator"))
+				c.ResponseError(object.GetUserForbiddenMessage(user, c.GetAcceptLanguage()))
 				return
 			}
 		} else if vform.Method == ResetVerification {
-			user = c.getCurrentUser()
+			user = c.GetCurrentUser()
 		} else if vform.Method == MfaAuthVerification {
 			if user == nil {
 				c.ResponseError(c.T("general:Please sign in first"))
 				return
 			}
-			mfaProps := user.GetMfaProps(object.EmailType, false)
+			mfaProps := c.getMfaAuthProps(user, object.EmailType)
 			if util.GetMaskedEmail(mfaProps.Secret) == vform.Dest {
 				vform.Dest = mfaProps.Secret
 			}
@@ -440,7 +480,7 @@ func (c *ApiController) SendVerificationCode() {
 		if vform.Method == MagicLinkVerification {
 			sendResp = object.SendMagicLinkToEmail(organization, user, provider, clientIp, vform.Dest, c.Ctx.Request.Host, vform.SigninPath, application, c.newMagicLinkSessionHash(), c.GetAcceptLanguage())
 		} else {
-			sendResp = object.SendVerificationCodeToEmail(organization, user, provider, clientIp, vform.Dest, vform.Method, c.Ctx.Request.Host, application.Name, application)
+			sendResp = object.SendVerificationCodeToEmail(organization, user, provider, clientIp, vform.Dest, vform.Method, c.Ctx.Request.Host, application.Name, application, c.GetAcceptLanguage())
 		}
 	case object.VerifyTypePhone:
 		if vform.Method == SignupVerification {
@@ -456,11 +496,16 @@ func (c *ApiController) SendVerificationCode() {
 				vform.Dest = user.Phone
 			}
 
-			if user, err = object.GetUserByPhone(organization.Name, vform.Dest); err != nil {
+			if user, err = object.GetUserByPhoneWithCountryCode(organization.Name, vform.Dest, vform.CountryCode); err != nil {
 				c.ResponseError(err.Error())
 				return
-			} else if user == nil {
+			} else if user == nil && (vform.Method == ForgetVerification || !application.IsVerificationCodeSignupEnabled(object.VerifyTypePhone) && !application.IsCodeSigninSignupEnabled(object.VerifyTypePhone)) {
 				c.ResponseError(c.T("verification:the user does not exist, please sign up first"))
+				return
+			}
+
+			if vform.Method == LoginVerification && !application.IsCodeSigninAllowedForUser(user) {
+				c.ResponseError(c.T("auth:Signing in with a verification code or a magic link is not enabled for your account"))
 				return
 			}
 
@@ -471,19 +516,29 @@ func (c *ApiController) SendVerificationCode() {
 				}
 			}
 
-			vform.CountryCode = user.GetCountryCode(vform.CountryCode)
+			if user != nil {
+				vform.CountryCode = user.GetCountryCode(vform.CountryCode)
+			} else if vform.CountryCode == "" && !strings.HasPrefix(vform.Dest, "+") && len(organization.CountryCodes) > 0 {
+				vform.CountryCode = organization.CountryCodes[0]
+			}
 		} else if vform.Method == ResetVerification || vform.Method == MfaSetupVerification {
-			if vform.CountryCode == "" {
-				if user = c.getCurrentUser(); user != nil {
-					vform.CountryCode = user.GetCountryCode(vform.CountryCode)
-				}
+			if user == nil {
+				user = c.GetCurrentUser()
+			}
+			if vform.CountryCode == "" && user != nil {
+				vform.CountryCode = user.GetCountryCode(vform.CountryCode)
+			}
+
+			if vform.Method == ResetVerification && !isUserDestMergeable(user, object.VerifyTypePhone, vform.Dest, vform.CountryCode) {
+				c.ResponseError(c.T("check:Phone already exists"))
+				return
 			}
 		} else if vform.Method == MfaAuthVerification {
 			if user == nil {
 				c.ResponseError(c.T("general:Please sign in first"))
 				return
 			}
-			mfaProps := user.GetMfaProps(object.SmsType, false)
+			mfaProps := c.getMfaAuthProps(user, object.SmsType)
 			if util.GetMaskedPhone(mfaProps.Secret) == vform.Dest {
 				vform.Dest = mfaProps.Secret
 			}
@@ -506,7 +561,7 @@ func (c *ApiController) SendVerificationCode() {
 			c.ResponseError(fmt.Sprintf(c.T("verification:Phone number is invalid in your region %s"), vform.CountryCode))
 			return
 		} else {
-			sendResp = object.SendVerificationCodeToPhone(organization, user, provider, clientIp, phone, application)
+			sendResp = object.SendVerificationCodeToPhone(organization, user, provider, clientIp, phone, application, c.GetAcceptLanguage())
 		}
 	}
 
@@ -550,7 +605,7 @@ func (c *ApiController) VerifyCaptcha() {
 		vform.ClientSecret = captchaProvider.ClientSecret
 	}
 
-	provider := captcha.GetCaptchaProvider(vform.CaptchaType)
+	provider := captcha.GetCaptchaProvider(vform.CaptchaType, captchaProvider.Endpoint)
 	if provider == nil {
 		c.ResponseError(c.T("verification:Invalid captcha provider."))
 		return
@@ -598,7 +653,7 @@ func (c *ApiController) ResetEmailOrPhone() {
 		return
 	}
 
-	countryCode := user.GetCountryCode("")
+	countryCode := user.GetCountryCode(c.Ctx.Request.Form.Get("countryCode"))
 	if destType == object.VerifyTypePhone {
 		normalizedPhone, normalizedCountryCode, isValid := util.GetNormalizedPhone(dest, countryCode)
 		if !isValid {
@@ -608,26 +663,30 @@ func (c *ApiController) ResetEmailOrPhone() {
 
 		dest, countryCode = normalizedPhone, normalizedCountryCode
 
-		if object.HasUserByPhoneAndCountryCode(user.Owner, dest, countryCode) {
-			c.ResponseError(c.T("check:Phone already exists"))
-			return
-		}
+		// the code only verifies the phone the account already has, nothing is changed
+		isOwnPhone := dest == user.Phone && countryCode == user.CountryCode
+		if !isOwnPhone {
+			if object.HasUserByPhoneAndCountryCode(user.Owner, dest, countryCode) {
+				c.ResponseError(c.T("check:Phone already exists"))
+				return
+			}
 
-		phoneItem := object.GetAccountItemByName("Phone", organization)
-		if phoneItem == nil {
-			c.ResponseError(c.T("verification:Unable to get the phone modify rule."))
-			return
-		}
+			phoneItem := object.GetAccountItemByName("Phone", organization)
+			if phoneItem == nil {
+				c.ResponseError(c.T("verification:Unable to get the phone modify rule."))
+				return
+			}
 
-		if pass, errMsg := object.CheckAccountItemModifyRule(phoneItem, user.IsAdminUser(), c.GetAcceptLanguage()); !pass {
-			c.ResponseError(errMsg)
-			return
+			if pass, errMsg := object.CheckAccountItemModifyRule(phoneItem, user.IsAdminUser(), c.GetAcceptLanguage()); !pass {
+				c.ResponseError(errMsg)
+				return
+			}
 		}
 		if checkDest, ok = util.GetE164Number(dest, countryCode); !ok {
 			c.ResponseError(fmt.Sprintf(c.T("verification:Phone number is invalid in your region %s"), countryCode))
 			return
 		}
-	} else if destType == object.VerifyTypeEmail {
+	} else if destType == object.VerifyTypeEmail && dest != user.Email {
 		if object.HasUserByField(user.Owner, "email", dest) {
 			c.ResponseError(c.T("check:Email already exists"))
 			return
@@ -645,7 +704,7 @@ func (c *ApiController) ResetEmailOrPhone() {
 		}
 	}
 
-	err = object.CheckVerifyCodeWithLimitAndIp(user, clientIp, checkDest, code, c.GetAcceptLanguage())
+	err = object.CheckVerifyCodeWithLimitAndIp(user.Owner, user, clientIp, checkDest, code, c.GetAcceptLanguage())
 	if err != nil {
 		c.ResponseError(err.Error())
 		return
@@ -664,8 +723,9 @@ func (c *ApiController) ResetEmailOrPhone() {
 		_, err = object.UpdateUser(id, user, columns, false)
 	case object.VerifyTypePhone:
 		user.Phone = dest
+		user.PhoneVerified = true
 		user.CountryCode = countryCode
-		_, err = object.UpdateUser(user.GetId(), user, []string{"phone", "country_code"}, false)
+		_, err = object.UpdateUser(user.GetId(), user, []string{"phone", "phone_verified", "country_code"}, false)
 	default:
 		c.ResponseError(c.T("verification:Unknown type"))
 		return
@@ -678,7 +738,7 @@ func (c *ApiController) ResetEmailOrPhone() {
 		c.SetSessionUsername(user.GetId())
 	}
 
-	err = object.DisableVerificationCode(checkDest)
+	err = object.DisableVerificationCode(user.Owner, user, checkDest)
 	if err != nil {
 		c.ResponseError(err.Error())
 		return
@@ -698,7 +758,7 @@ func (c *ApiController) VerifyCode() {
 	var authForm form.AuthForm
 	err := json.Unmarshal(c.Ctx.Input.RequestBody, &authForm)
 	if err != nil {
-		c.ResponseError(err.Error())
+		c.responseBodyError(err)
 		return
 	}
 
@@ -750,21 +810,19 @@ func (c *ApiController) VerifyCode() {
 		}
 	}
 
-	passed, err := c.checkOrgMasterVerificationCode(user, authForm.Code)
-	if err != nil {
-		c.ResponseError(c.T(err.Error()))
+	if !object.IsUserVerifyDest(user, checkDest, authForm.CountryCode) {
+		c.ResponseError(fmt.Sprintf(c.T("general:The user: %s doesn't exist"), util.GetId(authForm.Organization, authForm.Username)))
 		return
 	}
 
-	if !passed {
-		clientIp := util.GetClientIpFromRequest(c.Ctx.Request)
-		err = object.CheckVerifyCodeWithLimitAndIp(user, clientIp, checkDest, authForm.Code, c.GetAcceptLanguage())
-		if err != nil {
-			c.ResponseError(err.Error())
-			return
-		}
+	isMasterCode, err := c.checkVerifyCodeOrOrgMasterCode(user, checkDest, authForm.Code)
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
 
-		err = object.DisableVerificationCode(checkDest)
+	if !isMasterCode {
+		err = object.DisableVerificationCode(user.Owner, user, checkDest)
 		if err != nil {
 			c.ResponseError(err.Error())
 			return

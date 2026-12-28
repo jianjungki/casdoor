@@ -15,6 +15,7 @@
 package object
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -24,38 +25,59 @@ import (
 
 type ClaimsStandard struct {
 	*UserStandard
-	EmailVerified       bool        `json:"email_verified,omitempty"`
-	PhoneNumber         string      `json:"phone_number,omitempty"`
-	PhoneNumberVerified bool        `json:"phone_number_verified,omitempty"`
-	Gender              string      `json:"gender,omitempty"`
-	TokenType           string      `json:"tokenType,omitempty"`
-	Nonce               string      `json:"nonce,omitempty"`
-	Scope               string      `json:"scope,omitempty"`
-	Address             OIDCAddress `json:"address,omitempty"`
-	Azp                 string      `json:"azp,omitempty"`
-	Provider            string      `json:"provider,omitempty"`
+	EmailVerified       bool              `json:"email_verified,omitempty"`
+	PhoneNumber         string            `json:"phone_number,omitempty"`
+	PhoneNumberVerified bool              `json:"phone_number_verified,omitempty"`
+	Gender              string            `json:"gender,omitempty"`
+	TokenType           string            `json:"tokenType,omitempty"`
+	Nonce               string            `json:"nonce,omitempty"`
+	Scope               string            `json:"scope,omitempty"`
+	Address             *OIDCAddress      `json:"address,omitempty"`
+	Azp                 string            `json:"azp,omitempty"`
+	Provider            string            `json:"provider,omitempty"`
+	Act                 *ActClaim         `json:"act,omitempty"`
+	Cnf                 *DPoPConfirmation `json:"cnf,omitempty"`
 
+	AuthorizationDetails json.RawMessage `json:"authorization_details,omitempty"`
+
+	OidcIdTokenClaims
 	jwt.RegisteredClaims
 }
 
-func getStreetAddress(user *User) string {
-	var addrs string
+func getOIDCAddress(user *User) *OIDCAddress {
+	var lines []string
 	for _, addr := range user.Address {
-		addrs += addr + "\n"
+		if addr = strings.TrimSpace(addr); addr != "" {
+			lines = append(lines, addr)
+		}
 	}
-	return addrs
+
+	address := &OIDCAddress{
+		StreetAddress: strings.Join(lines, "\n"),
+		Locality:      user.Location,
+		Country:       user.Region,
+	}
+	if *address == (OIDCAddress{}) {
+		return nil
+	}
+	return address
 }
 
 func getStandardClaims(claims Claims) ClaimsStandard {
 	res := ClaimsStandard{
-		UserStandard:     getStandardUser(claims.User),
-		EmailVerified:    claims.User.EmailVerified,
-		TokenType:        claims.TokenType,
-		Nonce:            claims.Nonce,
-		Scope:            claims.Scope,
-		RegisteredClaims: claims.RegisteredClaims,
-		Azp:              claims.Azp,
-		Provider:         claims.Provider,
+		UserStandard:      getStandardUser(claims.User),
+		EmailVerified:     claims.User.EmailVerified,
+		TokenType:         claims.TokenType,
+		Nonce:             claims.Nonce,
+		Scope:             claims.Scope,
+		RegisteredClaims:  claims.RegisteredClaims,
+		Azp:               claims.Azp,
+		Provider:          claims.Provider,
+		Act:               claims.Act,
+		Cnf:               claims.Cnf,
+		OidcIdTokenClaims: claims.OidcIdTokenClaims,
+
+		AuthorizationDetails: claims.AuthorizationDetails,
 	}
 
 	res.Phone = ""
@@ -69,7 +91,7 @@ func getStandardClaims(claims Claims) ClaimsStandard {
 
 	for _, scope := range scopes {
 		if scope == "address" {
-			res.Address = OIDCAddress{StreetAddress: getStreetAddress(claims.User)}
+			res.Address = getOIDCAddress(claims.User)
 		} else if scope == "profile" {
 			res.Gender = claims.User.Gender
 		} else if scope == "phone" && claims.User.Phone != "" {
@@ -98,16 +120,9 @@ func ParseStandardJwtToken(token string, cert *Cert) (*ClaimsStandard, error) {
 			return nil, fmt.Errorf("the certificate field should not be empty for the cert: %v", cert)
 		}
 
-		if _, ok := token.Method.(*jwt.SigningMethodRSA); ok {
-			// RSA certificate
-			certificate, err = jwt.ParseRSAPublicKeyFromPEM([]byte(cert.Certificate))
-		} else if _, ok := token.Method.(*jwt.SigningMethodECDSA); ok {
-			// ES certificate
-			certificate, err = jwt.ParseECPublicKeyFromPEM([]byte(cert.Certificate))
-		} else {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-		}
-
+		kid, _ := token.Header["kid"].(string)
+		publicKey := cert.getCertificateByKeyId(kid)
+		certificate, err = getJwtVerifyKey(token, publicKey)
 		if err != nil {
 			return nil, err
 		}
@@ -128,10 +143,27 @@ func ParseStandardJwtToken(token string, cert *Cert) (*ClaimsStandard, error) {
 }
 
 func ParseStandardJwtTokenByApplication(token string, application *Application) (*ClaimsStandard, error) {
-	cert, err := getCertByApplication(application)
+	cert, err := getCertByApplicationOfToken(application, token)
 	if err != nil {
 		return nil, err
 	}
 
-	return ParseStandardJwtToken(token, cert)
+	return parseStandardJwtTokenOfApplication(token, application, cert)
+}
+
+// parseStandardJwtTokenOfApplication verifies a token an application uses itself, with its client secret when it is signed with HMAC
+func parseStandardJwtTokenOfApplication(token string, application *Application, cert *Cert) (*ClaimsStandard, error) {
+	if !isHmacJwtToken(token) {
+		return ParseStandardJwtToken(token, cert)
+	}
+
+	t, err := parseHmacJwtToken(token, application, &ClaimsStandard{})
+	if err != nil {
+		return nil, err
+	}
+	claims := t.Claims.(*ClaimsStandard)
+	if claims.UserStandard == nil {
+		claims.UserStandard = &UserStandard{}
+	}
+	return claims, nil
 }

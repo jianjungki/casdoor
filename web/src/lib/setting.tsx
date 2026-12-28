@@ -37,16 +37,56 @@ import viCountries from "i18n-iso-countries/langs/vi.json";
 import zhCountries from "i18n-iso-countries/langs/zh.json";
 import * as Conf from "@/Conf";
 import {authConfig} from "@/auth/Auth";
+import {BasePath, getRoutePath, withBasePath} from "@/lib/base-path";
 import "@/i18n";
 
-export const ServerUrl = "";
+export {BasePath, getOriginUrl, getRoutePath, withBasePath} from "@/lib/base-path";
+
+export const ServerUrl = BasePath;
 
 export const StaticBaseUrl = Conf.StaticBaseUrl;
 
 export const MAX_PAGE_SIZE = 25;
 export const SEARCH_DEBOUNCE_MS = 300;
 
+export const PricingUrl = "https://www.casdoor.com/pricing/self-hosted";
+
+// The pricing page tagged with the place the link sits in, for the analytics of www.casdoor.com. It carries only
+// that place and the edition, never this deployment's address. A hosted instance goes to the change of its plan instead.
+export function getPricingUrl(placement: string, edition?: string): string {
+  if (Conf.UpgradeUrl) {
+    const params = new URLSearchParams({host: window.location.host});
+    if (edition && edition !== "Community") {
+      params.set("edition", edition.toLowerCase());
+    }
+    return `${Conf.UpgradeUrl}?${params}`;
+  }
+  const params = new URLSearchParams({utm_source: "casdoor", utm_medium: "product", utm_campaign: placement});
+  if (edition && edition !== "Community") {
+    params.set("edition", edition.toLowerCase());
+  }
+  return `${PricingUrl}?${params}`;
+}
+
+// the backend ends the message of a feature that needs a higher edition with " (<pricing page>)"
+const editionRequiredSuffix = ` (${PricingUrl})`;
+
 export function showMessage(type: "success" | "error" | "info" | "warning", text: string) {
+  if (type === "error" && typeof text === "string" && text.includes(editionRequiredSuffix)) {
+    if (Conf.HideUpgrades) {
+      toast.error(text.replace(editionRequiredSuffix, ""), {duration: 15000});
+      return;
+    }
+    toast.error(text.replace(editionRequiredSuffix, ""), {
+      duration: 15000,
+      action: {
+        label: i18next.t("general:View editions and pricing"),
+        onClick: () => window.open(getPricingUrl("error"), "_blank", "noopener,noreferrer"),
+      },
+    });
+    return;
+  }
+
   if (type === "success") {
     toast.success(text);
   } else if (type === "error") {
@@ -77,22 +117,34 @@ export function getFullServerUrl() {
   if (fullServerUrl === "http://localhost:7002" || fullServerUrl === "http://localhost:7001") {
     fullServerUrl = "http://localhost:8000";
   }
-  return fullServerUrl;
+  return `${fullServerUrl}${BasePath}`;
 }
 
-// An OAuth redirect URI on Casdoor's own origin belongs to Casdoor itself: the whole
-// origin serves the frontend, so no client application can live there. Such a request
-// is signed in directly instead of being answered with a code nobody can collect.
+// An OAuth redirect URI on Casdoor's own origin (under its base path) belongs to Casdoor
+// itself: that whole path serves the frontend, so no client application can live there.
+// Such a request is signed in directly instead of being answered with a code nobody can collect.
 export function isSelfRedirectUri(redirectUri) {
   if (!redirectUri) {
     return false;
   }
 
   try {
-    return new URL(redirectUri).origin === getFullServerUrl();
+    const url = new URL(redirectUri);
+    if (url.origin !== new URL(getFullServerUrl()).origin) {
+      return false;
+    }
+    return BasePath === "" || url.pathname === BasePath || url.pathname.startsWith(`${BasePath}/`);
   } catch {
     return false;
   }
+}
+
+export function getOAuthIssuer() {
+  return document.querySelector("meta[name=\"casdoor-issuer\"]")?.getAttribute("content") || getFullServerUrl();
+}
+
+export function getOAuthIssuerParam() {
+  return `&iss=${encodeURIComponent(getOAuthIssuer())}`;
 }
 
 export function isMobile() {
@@ -184,14 +236,14 @@ export function copyToClipboard(text: string) {
   showMessage("success", i18next.t("general:Copied to clipboard successfully"));
 }
 
-export function getClickable(text) {
+export function getClickable(text, label: React.ReactNode = text) {
   return (
     <button
       type="button"
       className="text-left underline-offset-4 hover:underline"
       onClick={() => copyToClipboard(text)}
     >
-      {text}
+      {label}
     </button>
   );
 }
@@ -213,7 +265,7 @@ export function getThemeData(organization, application) {
   } else if (organization?.themeData?.isEnabled) {
     return organization.themeData;
   } else {
-    return Conf.ThemeDefault;
+    return Conf.getThemeDefault();
   }
 }
 
@@ -322,6 +374,14 @@ export const OtherProviderInfo = {
       logo: `${StaticBaseUrl}/img/social_twilio.svg`,
       url: "https://www.twilio.com/messaging",
     },
+    "Twilio Verify": {
+      logo: `${StaticBaseUrl}/img/social_twilio.svg`,
+      url: "https://www.twilio.com/docs/verify",
+    },
+    "Plugin": {
+      logo: `${StaticBaseUrl}/img/social_custom.png`,
+      url: "",
+    },
     "SmsBao SMS": {
       logo: `${StaticBaseUrl}/img/social_smsbao.png`,
       url: "https://www.smsbao.com/",
@@ -340,7 +400,7 @@ export const OtherProviderInfo = {
     },
     "Custom HTTP SMS": {
       logo: `${StaticBaseUrl}/img/social_default.png`,
-      url: "https://casdoor.org/docs/provider/sms/overview",
+      url: "https://casdoor.ai/docs/provider/sms/overview",
     },
     "Mock SMS": {
       logo: `${StaticBaseUrl}/img/social_default.png`,
@@ -370,11 +430,23 @@ export const OtherProviderInfo = {
     },
     "Custom HTTP Email": {
       logo: `${StaticBaseUrl}/img/social_default.png`,
-      url: "https://casdoor.org/docs/provider/email/overview",
+      url: "https://casdoor.ai/docs/provider/email/overview",
     },
     "Resend": {
       logo: `${StaticBaseUrl}/img/email_resend.png`,
       url: "https://resend.com/",
+    },
+    "Microsoft 365": {
+      logo: `${StaticBaseUrl}/img/social_microsoftonline.png`,
+      url: "https://learn.microsoft.com/exchange/client-developer/legacy-protocols/how-to-authenticate-an-imap-pop-smtp-application-by-using-oauth",
+    },
+    "Microsoft Graph": {
+      logo: `${StaticBaseUrl}/img/social_microsoftonline.png`,
+      url: "https://learn.microsoft.com/graph/api/user-sendmail",
+    },
+    "Gmail": {
+      logo: `${StaticBaseUrl}/img/social_google.png`,
+      url: "https://developers.google.com/workspace/gmail/imap/xoauth2-protocol",
     },
   },
   Storage: {
@@ -416,7 +488,7 @@ export const OtherProviderInfo = {
     },
     "Casdoor": {
       logo: `${StaticBaseUrl}/img/casdoor.png`,
-      url: "https://casdoor.org/docs/provider/storage/overview",
+      url: "https://casdoor.ai/docs/provider/storage/overview",
     },
     "CUCloud OSS": {
       logo: `${StaticBaseUrl}/img/social_cucloud.png`,
@@ -494,6 +566,10 @@ export const OtherProviderInfo = {
       logo: `${StaticBaseUrl}/img/payment_adyen.svg`,
       url: "https://www.adyen.com/",
     },
+    "Plugin": {
+      logo: `${StaticBaseUrl}/img/social_custom.png`,
+      url: "",
+    },
   },
   Captcha: {
     "Default": {
@@ -528,6 +604,10 @@ export const OtherProviderInfo = {
       logo: `${StaticBaseUrl}/img/social_cloudflare.png`,
       url: "https://www.cloudflare.com/products/turnstile/",
     },
+    "ALTCHA": {
+      logo: `${StaticBaseUrl}/img/social_altcha.svg`,
+      url: "https://altcha.org",
+    },
   },
   AI: {
     "OpenAI API - GPT": {
@@ -535,24 +615,18 @@ export const OtherProviderInfo = {
       url: "https://platform.openai.com",
     },
   },
-  Web3: {
-    "MetaMask": {
-      logo: `${StaticBaseUrl}/img/social_metamask.svg`,
-      url: "https://metamask.io/",
-    },
-    "Web3Onboard": {
-      logo: `${StaticBaseUrl}/img/social_web3onboard.svg`,
-      url: "https://onboard.blocknative.com/",
-    },
-  },
   Notification: {
+    "Plugin": {
+      logo: `${StaticBaseUrl}/img/social_custom.png`,
+      url: "",
+    },
     "Telegram": {
       logo: `${StaticBaseUrl}/img/social_telegram.png`,
       url: "https://telegram.org/",
     },
     "Custom HTTP": {
       logo: `${StaticBaseUrl}/img/email_default.png`,
-      url: "https://casdoor.org/docs/provider/notification/overview",
+      url: "https://casdoor.ai/docs/provider/notification/overview",
     },
     "DingTalk": {
       logo: `${StaticBaseUrl}/img/social_dingtalk.png`,
@@ -652,6 +726,16 @@ export const OtherProviderInfo = {
       logo: `${StaticBaseUrl}/img/social_aliyun.png`,
       url: "https://www.aliyun.com/product/idverification",
     },
+    "Plugin": {
+      logo: `${StaticBaseUrl}/img/social_custom.png`,
+      url: "",
+    },
+  },
+  Audit: {
+    "Syslog": {
+      logo: `${StaticBaseUrl}/img/social_default.png`,
+      url: "https://datatracker.ietf.org/doc/html/rfc5424",
+    },
   },
   Log: {
     "Casdoor Permission Log": {
@@ -696,7 +780,7 @@ export const UserFields = ["owner", "name", "password", "display_name", "id", "t
   "eveonline", "fitbit", "gitea", "heroku", "influxcloud", "instagram", "intercom", "kakao", "lastfm", "mailru",
   "meetup", "microsoftonline", "naver", "nextcloud", "onedrive", "oura", "patreon", "paypal", "salesforce", "shopify",
   "soundcloud", "spotify", "strava", "stripe", "tiktok", "tumblr", "twitch", "twitter", "typetalk", "uber", "vk",
-  "wepay", "xero", "yahoo", "yammer", "yandex", "zoom", "metamask", "web3onboard", "oidc", "custom", "webauthnCredentials",
+  "wepay", "xero", "yahoo", "yammer", "yandex", "zoom", "oidc", "custom", "webauthnCredentials",
   "preferred_mfa_type", "recovery_codes", "totp_secret", "mfa_phone_enabled", "mfa_email_enabled", "invitation",
   "invitation_code", "face_ids", "ldap", "properties", "roles", "permissions", "groups", "last_change_password_time",
   "last_signin_wrong_time", "signin_wrong_times", "managedAccounts", "mfaAccounts", "mfaItems", "need_update_password",
@@ -765,6 +849,10 @@ export const GetTranslatedUserItems = () => {
     {name: "Roles", label: i18next.t("general:Roles")},
     {name: "Permissions", label: i18next.t("general:Permissions")},
     {name: "3rd-party logins", label: i18next.t("user:3rd-party logins")},
+    {name: "Sessions", label: i18next.t("general:Sessions")},
+    {name: "AI apps", label: i18next.t("agent:AI apps")},
+    {name: "Connected accounts", label: i18next.t("agent:Connected accounts")},
+    {name: "Approvals", label: i18next.t("agent:Approvals")},
     {name: "Properties", label: i18next.t("user:Properties")},
     {name: "Is online", label: i18next.t("user:Is online")},
     {name: "Is admin", label: i18next.t("user:Is admin")},
@@ -775,6 +863,9 @@ export const GetTranslatedUserItems = () => {
     {name: "Multi-factor authentication", label: i18next.t("mfa:Multi-factor authentication")},
     {name: "WebAuthn credentials", label: i18next.t("user:WebAuthn credentials")},
     {name: "Last change password time", label: i18next.t("user:Last change password time")},
+    {name: "Deleted time", label: i18next.t("user:Deleted time")},
+    {name: "Last signin time", label: i18next.t("user:Last signin time")},
+    {name: "Last signin IP", label: i18next.t("user:Last signin IP")},
     {name: "Managed accounts", label: i18next.t("user:Managed accounts")},
     {name: "Face ID", label: i18next.t("login:Face ID")},
     {name: "MFA accounts", label: i18next.t("user:MFA accounts")},
@@ -875,12 +966,13 @@ export function getCountryCode(country) {
   return "";
 }
 
-export function getCountryCodeData(countryCodes: any = phoneNumber.getCountries()): any[] {
-  if (countryCodes?.includes("All")) {
+export function getCountryCodeData(countryCodes: any = undefined): any[] {
+  // organizations created from init.json come back with null countryCodes
+  if (!countryCodes || countryCodes.includes("All")) {
     countryCodes = phoneNumber.getCountries();
   }
   const countries = initCountries() as any;
-  return countryCodes?.map((countryCode) => {
+  return countryCodes.map((countryCode) => {
     if (phoneNumber.isSupportedCountry(countryCode)) {
       // fall back to English so an unregistered locale never empties the list
       const name = countries.getName(countryCode, getLanguage()) || countries.getName(countryCode, "en");
@@ -918,11 +1010,16 @@ export function isProviderVisible(providerItem) {
     return false;
   }
 
-  if (!["OAuth", "SAML", "Web3"].includes(providerItem.provider.category)) {
+  if (!["OAuth", "SAML"].includes(providerItem.provider.category)) {
     return false;
   }
 
   if (providerItem.provider.type === "WeChatMiniProgram") {
+    return false;
+  }
+
+  // inside WeChat only the Official Account (clientId2) can sign in, the QR code needs another device
+  if (providerItem.provider.type === "WeChat" && !providerItem.provider.clientId2 && navigator.userAgent.includes("MicroMessenger")) {
     return false;
   }
 
@@ -960,6 +1057,14 @@ export function isSignupItemPrompted(signupItem) {
   return signupItem.visible && signupItem.prompted;
 }
 
+// the signup items the prompt page can ask for, and the user field each one fills
+export const PromptedSignupItemFields: Record<string, string> = {
+  "Display name": "displayName",
+  "Email": "email",
+  "Phone": "phone",
+  "Country/Region": "region",
+};
+
 export function getAllPromptedProviderItems(application) {
   return application.providers?.filter(providerItem => isProviderPrompted(providerItem));
 }
@@ -995,6 +1100,10 @@ export function isValidEmail(email) {
   // https://github.com/yiminghe/async-validator/blob/057b0b047f88fac65457bae691d6cb7c6fe48ce1/src/rule/type.ts#L9
   const emailRegex = /^(([^<>()[\]\\.,;:\s@"]+(\.[^<>()[\]\\.,;:\s@"]+)*)|(".+"))@((\[[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}])|(([a-zA-Z\-0-9]+\.)+[a-zA-Z]{2,}))$/;
   return emailRegex.test(email);
+}
+
+export function isValidRealName(name) {
+  return /^[一-龥]{2,6}(?:·[一-龥]{1,10})*$/.test(name ?? "");
 }
 
 export function isValidPhone(phone, countryCode = "") {
@@ -1050,7 +1159,7 @@ export function hasPromptPage(application) {
   }
 
   const signupItems = getAllPromptedSignupItems(application);
-  if (signupItems?.filter(item => item.name === "Country/Region").length > 0) {
+  if (signupItems?.filter(item => PromptedSignupItemFields[item.name] !== undefined).length > 0) {
     return true;
   }
 
@@ -1083,12 +1192,17 @@ function isSignupItemAnswered(user, signupItem) {
     return false;
   }
 
-  if (signupItem.name !== "Country/Region") {
+  const field = PromptedSignupItemFields[signupItem.name];
+  if (field === undefined) {
     return true;
   }
 
-  const value = user["region"];
-  return value !== undefined && value !== "";
+  const value = user[field];
+  if (signupItem.name === "Display name" && signupItem.rule === "Real name") {
+    // a third-party nickname fills the display name but is not a real name
+    return isValidRealName(value);
+  }
+  return value !== undefined && value !== null && value !== "";
 }
 
 export function isPromptAnswered(user, application) {
@@ -1118,6 +1232,35 @@ export const MfaRuleOptional = "Optional";
 
 export const RequiredUpdatePassword = "RequiredUpdatePassword";
 
+/** the provider of the sign-in requires a verified phone or email before the application gets a code */
+export const RequiredContact = "RequiredContact";
+
+export function goToContactPrompt(applicationName: string | undefined, requiredContact: string) {
+  // the prompt page signs in again from here once the contact is verified
+  const signinUrl = localStorage.getItem("signinUrl");
+  if (signinUrl) {
+    sessionStorage.setItem("signinUrl", signinUrl);
+  }
+  const query = `?contact=${encodeURIComponent(requiredContact ?? "")}`;
+  goToLink(applicationName ? `/prompt/${encodeURIComponent(applicationName)}${query}` : `/prompt${query}`);
+}
+
+/** whether the phone or email that requiredContact names is verified, an email or phone a code is about to verify counts too */
+export function isRequiredContactMet(requiredContact: string, hasPhone: boolean, hasEmail: boolean) {
+  switch (requiredContact) {
+  case "Phone":
+    return hasPhone;
+  case "Email":
+    return hasEmail;
+  case "Phone or Email":
+    return hasPhone || hasEmail;
+  case "Phone and Email":
+    return hasPhone && hasEmail;
+  default:
+    return true;
+  }
+}
+
 export function goToUpdatePassword(applicationName?: string) {
   // remember where the login was started from, to go back after the password is updated
   const signinUrl = localStorage.getItem("signinUrl");
@@ -1132,6 +1275,15 @@ export function isRequiredEnableMfa(user, organization) {
     return false;
   }
   return getMfaItemsByRules(user, organization, [MfaRuleRequired]).length > 0;
+}
+
+/** The MFA types the user may set up: the user's own MFA items, else the organization's. An empty list allows all types. */
+export function getAllowedMfaTypes(user, organization): string[] {
+  let mfaItems = organization?.mfaItems ?? [];
+  if (user?.mfaItems && user.mfaItems.length !== 0) {
+    mfaItems = user.mfaItems;
+  }
+  return (mfaItems ?? []).map((mfaItem) => mfaItem.name);
 }
 
 export function getMfaItemsByRules(user, organization, mfaRules = []) {
@@ -1173,23 +1325,80 @@ export function myParseInt(i) {
   return isNaN(res) ? 0 : res;
 }
 
+export function myParseFloat(i) {
+  const res = parseFloat(i);
+  return isNaN(res) ? 0 : res;
+}
+
+export function isScriptUrl(link) {
+  try {
+    const protocol = new URL(link, window.location.href).protocol;
+    return protocol === "javascript:" || protocol === "data:" || protocol === "vbscript:";
+  } catch (e) {
+    return false;
+  }
+}
+
 export function openLink(link) {
+  if (isScriptUrl(link)) {
+    return;
+  }
   // this.props.history.push(link);
   const w = window.open("about:blank");
-  w.location.href = link;
+  w.location.href = withBasePath(link);
 }
 
 export function openLinkSafe(link) {
+  if (isScriptUrl(link)) {
+    return;
+  }
   // Javascript window.open issue in safari
   // https://stackoverflow.com/questions/45569893/javascript-window-open-issue-in-safari
   const a = document.createElement("a");
-  a.href = link;
+  a.href = withBasePath(link);
   a.setAttribute("target", "_blank");
   a.click();
 }
 
+let leavingPage = false;
+
+// a custom scheme hands the link to a native app and a fragment of this page stays on it
+function unloadsPage(link) {
+  try {
+    const url = new URL(link, window.location.href);
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      return false;
+    }
+    return !(url.hash !== "" && url.href.split("#")[0] === window.location.href.split("#")[0]);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether goToLink() or createFormAndSubmit() has sent the browser to another page that is still loading. */
+export function isLeavingPage() {
+  return leavingPage;
+}
+
+/** Calls onRestored when the browser shows this page again from its back-forward cache. */
+export function onPageRestored(onRestored) {
+  const onPageShow = (event) => {
+    if (event.persisted) {
+      leavingPage = false;
+      onRestored();
+    }
+  };
+  window.addEventListener("pageshow", onPageShow);
+  return () => window.removeEventListener("pageshow", onPageShow);
+}
+
 export function goToLink(link) {
-  window.location.href = link;
+  if (isScriptUrl(link)) {
+    return;
+  }
+  const href = withBasePath(link);
+  leavingPage = unloadsPage(href);
+  window.location.href = href;
 }
 
 
@@ -1205,6 +1414,18 @@ export function isLocalAdminUser(account) {
     return false;
   }
   return account.isAdmin === true || isAdminUser(account);
+}
+
+// the ID is cleared from the user when the organization's "ID" account item hides it,
+// so fall back to the owner and name
+export function isSelfUser(account, user) {
+  if (!account || !user) {
+    return false;
+  }
+  if (user.id && account.id) {
+    return user.id === account.id;
+  }
+  return account.owner === user.owner && account.name === user.name;
 }
 
 /**
@@ -1381,14 +1602,14 @@ export function isCustomOAuthType(type) {
 }
 
 export function getProviderLogoURL(provider) {
-  if (isCustomOAuthType(provider.type) && provider.customLogo) {
+  if ((isCustomOAuthType(provider.type) || provider.type === "Plugin") && provider.customLogo) {
     return provider.customLogo;
   }
   if (provider.category === "OAuth") {
-    const type = isCustomOAuthType(provider.type) ? "Custom" : provider.type;
+    const type = isCustomOAuthType(provider.type) || provider.type === "Plugin" ? "Custom" : provider.type;
     return `${StaticBaseUrl}/img/social_${type.toLowerCase()}.png`;
   } else {
-    const info = OtherProviderInfo[provider.category][provider.type];
+    const info = OtherProviderInfo[provider.category]?.[provider.type];
     // avoid crash when provider is not found
     if (info) {
       return info.logo;
@@ -1490,6 +1711,7 @@ export function getProviderTypeOptions(category) {
         {id: "Custom9", name: "Custom9"},
         {id: "Custom10", name: "Custom10"},
         {id: "Custom Flexible", name: "Custom Flexible"},
+        {id: "Plugin", name: "Plugin"},
       ]
     );
   } else if (category === "Email") {
@@ -1502,6 +1724,9 @@ export function getProviderTypeOptions(category) {
         {id: "SendGrid", name: "SendGrid"},
         {id: "Custom HTTP Email", name: "Custom HTTP Email"},
         {id: "Resend", name: "Resend"},
+        {id: "Microsoft 365", name: "Microsoft 365"},
+        {id: "Microsoft Graph", name: "Microsoft Graph"},
+        {id: "Gmail", name: "Gmail"},
       ]
     );
   } else if (category === "SMS") {
@@ -1521,9 +1746,11 @@ export function getProviderTypeOptions(category) {
         {id: "Huawei Cloud SMS", name: "Huawei Cloud SMS"},
         {id: "UCloud SMS", name: "UCloud SMS"},
         {id: "Twilio SMS", name: "Twilio SMS"},
+        {id: "Twilio Verify", name: "Twilio Verify"},
         {id: "SmsBao SMS", name: "SmsBao SMS"},
         {id: "SUBMAIL SMS", name: "SUBMAIL SMS"},
         {id: "Msg91 SMS", name: "Msg91 SMS"},
+        {id: "Plugin", name: "Plugin"},
       ]
     );
   } else if (category === "Storage") {
@@ -1564,6 +1791,7 @@ export function getProviderTypeOptions(category) {
       {id: "FastSpring", name: "FastSpring"},
       {id: "Lemon Squeezy", name: "Lemon Squeezy"},
       {id: "Adyen", name: "Adyen"},
+      {id: "Plugin", name: "Plugin"},
     ]);
   } else if (category === "Captcha") {
     return ([
@@ -1574,11 +1802,7 @@ export function getProviderTypeOptions(category) {
       {id: "Aliyun Captcha", name: "Aliyun Captcha"},
       {id: "GEETEST", name: "GEETEST"},
       {id: "Cloudflare Turnstile", name: "Cloudflare Turnstile"},
-    ]);
-  } else if (category === "Web3") {
-    return ([
-      {id: "MetaMask", name: "MetaMask"},
-      {id: "Web3Onboard", name: "Web3-Onboard"},
+      {id: "ALTCHA", name: "ALTCHA"},
     ]);
   } else if (category === "Notification") {
     return ([
@@ -1602,6 +1826,7 @@ export function getProviderTypeOptions(category) {
       {id: "Viber", name: "Viber"},
       {id: "CUCloud", name: "CUCloud"},
       {id: "WeCom", name: "WeCom"},
+      {id: "Plugin", name: "Plugin"},
     ]);
   } else if (category === "Face ID") {
     return ([
@@ -1616,6 +1841,11 @@ export function getProviderTypeOptions(category) {
     return ([
       {id: "Jumio", name: "Jumio"},
       {id: "Alibaba Cloud", name: "Alibaba Cloud"},
+      {id: "Plugin", name: "Plugin"},
+    ]);
+  } else if (category === "Audit") {
+    return ([
+      {id: "Syslog", name: "Syslog"},
     ]);
   } else if (category === "Log") {
     return ([
@@ -1715,6 +1945,19 @@ export function getProvidersRule(application, item) {
   return showForm ? "small" : "big";
 }
 
+// The login page offers a credential form, the sign-in providers or a QR panel; without any of them it has nothing to sign in with.
+export function hasAnySigninMethod(application) {
+  if (isPasswordEnabled(application) || isCodeSigninEnabled(application) || isWebAuthnEnabled(application) ||
+    isLdapEnabled(application) || isFaceIdEnabled(application) || isMagicLinkEnabled(application) || isCertLoginEnabled(application)) {
+    return true;
+  }
+  const providersShown = (application?.signinItems ?? []).some(item => item.name === "Providers" && item.visible);
+  if (providersShown && (application?.providers ?? []).some(item => isProviderVisibleForSignIn(item))) {
+    return true;
+  }
+  return (application?.signinMethods ?? []).some(item => (item.name === "WeChat" || item.name === "Device login") && item.rule === "Login page");
+}
+
 export function getAutoSigninDefaultValue(application) {
   return getSigninItem(application, "Forgot password?")?.rule !== "Auto sign in - False";
 }
@@ -1749,6 +1992,10 @@ export function isFaceIdEnabled(application) {
 
 export function isMagicLinkEnabled(application) {
   return isSigninMethodEnabled(application, "Magic link");
+}
+
+export function isCertLoginEnabled(application) {
+  return isSigninMethodEnabled(application, "Certificate");
 }
 
 
@@ -1810,6 +2057,18 @@ export function getApplicationDisplayName(application) {
 
 export function getRandomName() {
   return Math.random().toString(36).slice(-6);
+}
+
+/**
+ * Remembers where to land after sign-in. Only same-site paths are kept, so a
+ * crafted ?from= link cannot bounce the user to another site.
+ */
+export function setFromLink(from) {
+  if (typeof from === "string" && from.startsWith("/") && !from.startsWith("//") && !from.startsWith("/\\") && !from.startsWith("/login")) {
+    sessionStorage.setItem("from", from);
+  } else {
+    sessionStorage.removeItem("from");
+  }
 }
 
 export function getFromLink() {
@@ -2094,7 +2353,7 @@ export function getDefaultHtmlEmailContent() {
         <img src="${StaticBaseUrl}/img/casdoor-logo_1185x256.png" alt="Casdoor Logo" width="300">
     </div>
     <p><strong>%{user.friendlyName}</strong>, here is your verification code</p>
-    <p>Use this code for your transaction. It's valid for 5 minutes</p>
+    <p>Use this code for your transaction. It's valid for 10 minutes</p>
     <div class="code">
         %s
     </div>
@@ -2319,6 +2578,7 @@ export function getApiPaths() {
   res.push("new-user"); // Custom event for new user creation
   res.push("new-user-ldap"); // Custom event for new user creation via LDAP sync
   res.push("new-user-syncer"); // Custom event for new user creation via syncer
+  res.push("ciba-request"); // Custom event for an application or agent asking the user to approve, with ${link} and ${message}
 
   // CRUD operations for objects
   objects.forEach(obj => {
@@ -2333,8 +2593,10 @@ export function getApiPaths() {
     }
     if (obj === "user") {
       res.push("remove-user-from-group", "upload-users");
-      res.push("check-user-password", "set-password", "reset-email-or-phone");
+      res.push("check-user-password", "set-password", "reset-email-or-phone", "merge-user");
       res.push("verify-identification");
+      res.push("forbid-user", "unforbid-user"); // Custom events for the user being forbidden or unforbidden by any path
+      res.push("soft-delete-user", "restore-user", "purge-user"); // Custom events for the user being soft-deleted, restored or deleted for good by any path
     }
     if (obj === "group") {
       res.push("upload-groups");
@@ -2390,9 +2652,6 @@ export function getApiPaths() {
   // SAML APIs
   res.push("acs", "saml/metadata");
 
-  // Casbin engine APIs
-  res.push("run-casbin-command", "refresh-engines");
-
   // Monitoring and health APIs
   res.push("health", "metrics");
 
@@ -2445,6 +2704,9 @@ export function getRepoUrl(name) {
 }
 
 export function createFormAndSubmit(url, params) {
+  if (isScriptUrl(url)) {
+    return;
+  }
   const form = document.createElement("form");
   form.method = "post";
   form.action = url;
@@ -2461,6 +2723,7 @@ export function createFormAndSubmit(url, params) {
   }
 
   document.body.appendChild(form);
+  leavingPage = unloadsPage(url);
   form.submit();
   setTimeout(() => {form.remove();}, 500);
 }
@@ -2477,6 +2740,11 @@ export function getForgetLink(application) {
   return application.forgetUrl;
 }
 
+/** The backend never signs anyone up into the built-in organization, whose members are global admins. */
+export function isSignupAllowed(application) {
+  return !!application?.enableSignUp && application.organization !== "built-in";
+}
+
 /** The OAuth params have to survive the hop, or the signup cannot hand back a code. */
 export function getSignupLink(application) {
   if (!application) {
@@ -2484,36 +2752,50 @@ export function getSignupLink(application) {
   }
 
   let url;
-  if (window.location.pathname.includes("/login/oauth/authorize")) {
-    url = window.location.pathname.replace("/login/oauth/authorize", "/signup/oauth/authorize");
+  if (application.signupUrl) {
+    // the application's own signup page, also when signing in through OAuth
+    url = application.signupUrl;
+  } else if (getRoutePath().includes("/login/oauth/authorize")) {
+    url = getRoutePath().replace("/login/oauth/authorize", "/signup/oauth/authorize");
   } else if (authConfig.appName === application.name) {
     url = "/signup";
-  } else if (!application.signupUrl) {
+  } else {
     url = application.isShared
       ? `/signup/${application.name}-org-${application.organization}`
       : `/signup/${application.name}`;
-  } else {
-    url = application.signupUrl;
   }
   return url + window.location.search;
 }
 
-/** The sign-in URL carries the OAuth params, so remember it before leaving for the signup or forget page. */
-export function storeSigninUrl() {
-  sessionStorage.setItem("signinUrl", window.location.pathname + window.location.search);
+function getSigninUrlApplicationKey(application) {
+  return application ? `${application.organization}/${application.name}` : "";
 }
 
-export function getStoredSigninUrl() {
+/** The sign-in URL carries the OAuth params, so remember it before leaving for the signup or forget page. */
+export function storeSigninUrl(application, signinUrl?: string) {
+  sessionStorage.setItem("signinUrl", signinUrl ?? getRoutePath() + window.location.search);
+  sessionStorage.setItem("signinUrlApplication", getSigninUrlApplicationKey(application));
+}
+
+/** A sign-in URL stored for another application is ignored, so its page links back to its own sign-in. */
+export function getStoredSigninUrl(application?) {
   const signinUrl = sessionStorage.getItem("signinUrl");
-  return signinUrl?.startsWith("/") ? signinUrl : "";
+  if (!signinUrl?.startsWith("/")) {
+    return "";
+  }
+  const storedApplication = sessionStorage.getItem("signinUrlApplication");
+  if (application && storedApplication && storedApplication !== getSigninUrlApplicationKey(application)) {
+    return "";
+  }
+  return signinUrl;
 }
 
 export function getLoginLink(application) {
   let url;
   if (application === null) {
     url = null;
-  } else if (window.location.pathname.includes("/signup/oauth/authorize")) {
-    url = window.location.pathname.replace("/signup/oauth/authorize", "/login/oauth/authorize");
+  } else if (getRoutePath().includes("/signup/oauth/authorize")) {
+    url = getRoutePath().replace("/signup/oauth/authorize", "/login/oauth/authorize");
   } else if (authConfig.appName === application.name) {
     url = "/login";
   } else if (application.signinUrl === "") {

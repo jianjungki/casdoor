@@ -39,13 +39,15 @@ type VerifyResult struct {
 }
 
 type verifyCodeErrorInfo struct {
-	wrongTimes    int
-	lastWrongTime time.Time
+	WrongTimes    int       `json:"wrongTimes"`
+	LastWrongTime time.Time `json:"lastWrongTime"`
 }
+
+const verifyCodeErrorLifetime = 24 * time.Hour
 
 var (
 	ResetLinkReg           *regexp.Regexp
-	verifyCodeErrorMap     = map[string]*verifyCodeErrorInfo{}
+	verifyCodeErrorMap     = newSharedMap[*verifyCodeErrorInfo]("verify_code_error")
 	verifyCodeErrorMapLock sync.Mutex
 )
 
@@ -80,15 +82,19 @@ type VerificationRecord struct {
 	IsUsed     bool   `xorm:"notnull" json:"isUsed"`
 }
 
-func IsAllowSend(user *User, remoteAddr, recordType string, application *Application) error {
-	var record VerificationRecord
-	record.RemoteAddr = remoteAddr
-	record.Type = recordType
+func IsAllowSend(user *User, remoteAddr, recordType string, application *Application, lang string) error {
+	userId := ""
 	if user != nil {
-		record.User = user.GetId()
+		userId = user.GetId()
 	}
 
-	has, err := ormer.Engine.Desc("created_time").Get(&record)
+	// the "user" condition has to be spelled out: as a struct field an empty user is
+	// dropped from the WHERE, and an anonymous send is then throttled by every other
+	// user's record coming from the same address
+	record := VerificationRecord{}
+	has, err := ormer.Engine.Where("remote_addr = ? and type = ?", remoteAddr, recordType).
+		And(fmt.Sprintf("%s = ?", quoteColumn("user")), userId).
+		Desc("created_time").Get(&record)
 	if err != nil {
 		return err
 	}
@@ -101,13 +107,13 @@ func IsAllowSend(user *User, remoteAddr, recordType string, application *Applica
 
 	now := time.Now().Unix()
 	if has && now-record.Time < resendTimeoutInSeconds {
-		return fmt.Errorf("you can only send one code in %ds", resendTimeoutInSeconds)
+		return fmt.Errorf(i18n.Translate(lang, "verification:you can only send one code in %ds"), resendTimeoutInSeconds)
 	}
 
 	return nil
 }
 
-func SendVerificationCodeToEmail(organization *Organization, user *User, provider *Provider, remoteAddr string, dest string, method string, host string, applicationName string, application *Application) error {
+func SendVerificationCodeToEmail(organization *Organization, user *User, provider *Provider, remoteAddr string, dest string, method string, host string, applicationName string, application *Application, lang string) error {
 	sender := organization.DisplayName
 	title := provider.Title
 
@@ -116,12 +122,11 @@ func SendVerificationCodeToEmail(organization *Organization, user *User, provide
 	//	code = organization.MasterVerificationCode
 	// }
 
-	// "You have requested a verification code at Casdoor. Here is your code: %s, please enter in 5 minutes."
+	// "You have requested a verification code at Casdoor. Here is your code: %s, please enter in 10 minutes."
 	content := strings.Replace(provider.Content, "%s", code, 1)
 
-	if method == "forget" {
-		originFrontend, _ := getOriginFromHost(host)
-
+	originFrontend, isOriginTrusted := getTrustedOriginFrontend(host)
+	if method == "forget" && isOriginTrusted {
 		query := url.Values{}
 		query.Add("code", code)
 		query.Add("username", user.Name)
@@ -142,7 +147,7 @@ func SendVerificationCodeToEmail(organization *Organization, user *User, provide
 	}
 	content = strings.Replace(content, "%{user.friendlyName}", userString, 1)
 
-	err := IsAllowSend(user, remoteAddr, provider.Category, application)
+	err := IsAllowSend(user, remoteAddr, provider.Category, application, lang)
 	if err != nil {
 		return err
 	}
@@ -160,8 +165,13 @@ func SendVerificationCodeToEmail(organization *Organization, user *User, provide
 	return nil
 }
 
-func SendVerificationCodeToPhone(organization *Organization, user *User, provider *Provider, remoteAddr string, dest string, application *Application) error {
-	err := IsAllowSend(user, remoteAddr, provider.Category, application)
+func SendVerificationCodeToPhone(organization *Organization, user *User, provider *Provider, remoteAddr string, dest string, application *Application, lang string) error {
+	err := IsAllowSend(user, remoteAddr, provider.Category, application, lang)
+	if err != nil {
+		return err
+	}
+
+	err = checkSmsSecurityPolicy(organization, dest, lang)
 	if err != nil {
 		return err
 	}
@@ -176,11 +186,16 @@ func SendVerificationCodeToPhone(organization *Organization, user *User, provide
 		return err
 	}
 
+	if provider.Type == TwilioVerify {
+		code = ""
+	}
+
 	err = AddToVerificationRecord(user, provider, organization, remoteAddr, provider.Category, dest, code)
 	if err != nil {
 		return err
 	}
 
+	checkSmsVolume(organization)
 	return nil
 }
 
@@ -222,67 +237,61 @@ func filterRecordIn24Hours(record *VerificationRecord) *VerificationRecord {
 	return record
 }
 
-func getVerificationRecord(dest string) (*VerificationRecord, error) {
-	record := &VerificationRecord{}
-	record.Receiver = dest
-
-	has, err := ormer.Engine.Desc("time").Where("is_used = ?", false).Get(record)
-	if err != nil {
-		return nil, err
+// verificationScope limits a code to the organization of the application that sent it, or to
+// the user it was sent to: an organization admin controls the providers of their own applications, so
+// a code they sent for an address must not work for the account of another organization
+func verificationScope(owner string, user *User) (string, []interface{}) {
+	if user == nil {
+		return "owner = ?", []interface{}{owner}
 	}
 
-	record = filterRecordIn24Hours(record)
-	if record == nil {
-		has = false
-	}
-
-	if !has {
-		record = &VerificationRecord{}
-		record.Receiver = dest
-
-		has, err = ormer.Engine.Desc("time").Get(record)
-		if err != nil {
-			return nil, err
-		}
-
-		record = filterRecordIn24Hours(record)
-		if record == nil {
-			has = false
-		}
-
-		if !has {
-			return nil, nil
-		}
-
-		return record, nil
-	}
-
-	return record, nil
+	return fmt.Sprintf("(owner = ? or %s = ?)", quoteColumn("user")), []interface{}{owner, user.GetId()}
 }
 
-func getUnusedVerificationRecord(dest string) (*VerificationRecord, error) {
-	record := &VerificationRecord{}
-	record.Receiver = dest
+func findVerificationRecord(owner string, user *User, dest string, isUnusedOnly bool) (*VerificationRecord, error) {
+	scope, args := verificationScope(owner, user)
+	session := ormer.Engine.Where("receiver = ?", dest).And(scope, args...)
+	if isUnusedOnly {
+		session = session.And("is_used = ?", false)
+	}
 
-	has, err := ormer.Engine.Desc("time").Where("is_used = ?", false).Get(record)
+	record := &VerificationRecord{}
+	has, err := session.Desc("time").Get(record)
 	if err != nil {
 		return nil, err
 	}
-
-	record = filterRecordIn24Hours(record)
-	if record == nil {
-		has = false
-	}
-
 	if !has {
 		return nil, nil
 	}
 
-	return record, nil
+	return filterRecordIn24Hours(record), nil
 }
 
-func CheckVerificationCode(dest string, code string, lang string) (*VerifyResult, error) {
-	record, err := getVerificationRecord(dest)
+func getVerificationRecord(owner string, user *User, dest string) (*VerificationRecord, error) {
+	if dest == "" || owner == "" {
+		return nil, nil
+	}
+
+	record, err := findVerificationRecord(owner, user, dest, true)
+	if err != nil || record != nil {
+		return record, err
+	}
+
+	return findVerificationRecord(owner, user, dest, false)
+}
+
+func getUnusedVerificationRecord(owner string, user *User, dest string) (*VerificationRecord, error) {
+	if dest == "" || owner == "" {
+		return nil, nil
+	}
+
+	return findVerificationRecord(owner, user, dest, true)
+}
+
+// CheckVerificationCode checks a code sent to dest through an application of the organization
+// owner, or sent to the user when one is given
+func CheckVerificationCode(owner string, user *User, dest string, code string, lang string) (*VerifyResult, error) {
+	record, err := getVerificationRecord(owner, user, dest)
 	if err != nil {
 		return nil, err
 	}
@@ -299,6 +308,27 @@ func CheckVerificationCode(dest string, code string, lang string) (*VerifyResult
 		return &VerifyResult{timeoutError, fmt.Sprintf(i18n.Translate(lang, "verification:You should verify your code in %d min!"), timeoutInMinutes)}, nil
 	}
 
+	if record.Code == "" {
+		if code == "" {
+			return &VerifyResult{wrongCodeError, i18n.Translate(lang, "verification:Wrong verification code!")}, nil
+		}
+
+		isApproved, err := checkTwilioVerifyCode(record, code)
+		if err != nil {
+			return nil, err
+		}
+		if !isApproved {
+			return &VerifyResult{wrongCodeError, i18n.Translate(lang, "verification:Wrong verification code!")}, nil
+		}
+
+		// Twilio approves a code only once, keep it so that the later checks of the same flow pass
+		record.Code = code
+		_, err = ormer.Engine.ID(core.PK{record.Owner, record.Name}).Cols("code").Update(record)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	if record.Code != code {
 		return &VerifyResult{wrongCodeError, i18n.Translate(lang, "verification:Wrong verification code!")}, nil
 	}
@@ -306,9 +336,12 @@ func CheckVerificationCode(dest string, code string, lang string) (*VerifyResult
 	return &VerifyResult{VerificationSuccess, ""}, nil
 }
 
-func DisableVerificationCode(dest string) error {
-	record, err := getUnusedVerificationRecord(dest)
-	if record == nil || err != nil {
+func DisableVerificationCode(owner string, user *User, dest string) error {
+	record, err := getUnusedVerificationRecord(owner, user, dest)
+	if err != nil {
+		return err
+	}
+	if record == nil {
 		return nil
 	}
 
@@ -324,14 +357,14 @@ func CheckSigninCode(user *User, dest, code, lang string) error {
 		return err
 	}
 
-	result, err := CheckVerificationCode(dest, code, lang)
+	result, err := CheckVerificationCode(user.Owner, user, dest, code, lang)
 	if err != nil {
 		return err
 	}
 
 	switch result.Code {
 	case VerificationSuccess:
-		return resetUserSigninErrorTimes(user)
+		return ResetUserSigninErrorTimes(user)
 	case wrongCodeError:
 		return recordSigninErrorInfo(user, lang)
 	default:
@@ -359,21 +392,21 @@ func checkVerifyCodeErrorTimes(user *User, dest, lang string) error {
 	verifyCodeErrorMapLock.Lock()
 	defer verifyCodeErrorMapLock.Unlock()
 
-	errorInfo, ok := verifyCodeErrorMap[key]
+	errorInfo, ok := verifyCodeErrorMap.Load(key)
 	if !ok || errorInfo == nil {
 		return nil
 	}
 
-	if errorInfo.wrongTimes < failedSigninLimit {
+	if errorInfo.WrongTimes < failedSigninLimit {
 		return nil
 	}
 
-	minutes := failedSigninFrozenTime - int(time.Now().UTC().Sub(errorInfo.lastWrongTime).Minutes())
+	minutes := failedSigninFrozenTime - int(time.Now().UTC().Sub(errorInfo.LastWrongTime).Minutes())
 	if minutes > 0 {
 		return fmt.Errorf(i18n.Translate(lang, "check:You have entered the wrong password or code too many times, please wait for %d minutes and try again"), minutes)
 	}
 
-	delete(verifyCodeErrorMap, key)
+	verifyCodeErrorMap.Delete(key)
 	return nil
 }
 
@@ -388,21 +421,21 @@ func recordVerifyCodeErrorInfo(user *User, dest, lang string) error {
 	verifyCodeErrorMapLock.Lock()
 	defer verifyCodeErrorMapLock.Unlock()
 
-	errorInfo, ok := verifyCodeErrorMap[key]
+	errorInfo, ok := verifyCodeErrorMap.Load(key)
 	if !ok || errorInfo == nil {
 		errorInfo = &verifyCodeErrorInfo{}
-		verifyCodeErrorMap[key] = errorInfo
 	}
 
-	if errorInfo.wrongTimes < failedSigninLimit {
-		errorInfo.wrongTimes++
+	if errorInfo.WrongTimes < failedSigninLimit {
+		errorInfo.WrongTimes++
 	}
 
-	if errorInfo.wrongTimes >= failedSigninLimit {
-		errorInfo.lastWrongTime = time.Now().UTC()
+	if errorInfo.WrongTimes >= failedSigninLimit {
+		errorInfo.LastWrongTime = time.Now().UTC()
 	}
+	verifyCodeErrorMap.Store(key, errorInfo, verifyCodeErrorLifetime)
 
-	leftChances := failedSigninLimit - errorInfo.wrongTimes
+	leftChances := failedSigninLimit - errorInfo.WrongTimes
 	if leftChances >= 0 {
 		return fmt.Errorf(i18n.Translate(lang, "check:password or code is incorrect, you have %s remaining chances"), strconv.Itoa(leftChances))
 	}
@@ -416,7 +449,7 @@ func resetVerifyCodeErrorTimes(user *User, dest string) {
 	verifyCodeErrorMapLock.Lock()
 	defer verifyCodeErrorMapLock.Unlock()
 
-	delete(verifyCodeErrorMap, key)
+	verifyCodeErrorMap.Delete(key)
 }
 
 func CheckVerifyCodeWithLimit(user *User, dest, code, lang string) error {
@@ -424,7 +457,7 @@ func CheckVerifyCodeWithLimit(user *User, dest, code, lang string) error {
 		return err
 	}
 
-	result, err := CheckVerificationCode(dest, code, lang)
+	result, err := CheckVerificationCode(user.Owner, user, dest, code, lang)
 	if err != nil {
 		return err
 	}
@@ -440,13 +473,30 @@ func CheckVerifyCodeWithLimit(user *User, dest, code, lang string) error {
 	}
 }
 
+func CheckFaceIdWithLimit(user *User, check func() error, lang string) error {
+	err := checkSigninErrorTimes(user, lang)
+	if err != nil {
+		return err
+	}
+
+	err = check()
+	if err != nil {
+		if recordErr := recordSigninErrorInfo(user, lang); recordErr != nil {
+			return fmt.Errorf("%s, %s", err.Error(), recordErr.Error())
+		}
+		return err
+	}
+
+	return ResetUserSigninErrorTimes(user)
+}
+
 func CheckFaceId(user *User, faceId []float64, lang string) error {
 	if len(user.FaceIds) == 0 {
 		return errors.New(i18n.Translate(lang, "check:Face data does not exist, cannot log in"))
 	}
 
 	for _, userFaceId := range user.FaceIds {
-		if faceId == nil || len(userFaceId.FaceIdData) != len(faceId) {
+		if len(faceId) == 0 || len(userFaceId.FaceIdData) != len(faceId) {
 			continue
 		}
 		var sumOfSquares float64
@@ -460,6 +510,20 @@ func CheckFaceId(user *User, faceId []float64, lang string) error {
 	}
 
 	return errors.New(i18n.Translate(lang, "check:Face data mismatch"))
+}
+
+// IsUserVerifyDest checks that dest, the email or E.164 phone a code is checked against, is the
+// user's own: the user is looked up by name first, so it may not be the owner of the typed address
+func IsUserVerifyDest(user *User, dest string, countryCode string) bool {
+	if strings.Contains(dest, "@") {
+		return user.Email != "" && strings.EqualFold(user.Email, dest)
+	}
+
+	if user.CountryCode != "" {
+		countryCode = user.CountryCode
+	}
+	phone, _ := util.GetE164Number(user.Phone, countryCode)
+	return user.Phone != "" && phone == dest
 }
 
 func GetVerifyType(username string) (verificationCodeType string) {

@@ -80,12 +80,14 @@ func ExpirePermissions() error {
 }
 
 // InitExpirePermissions runs the permission expiration job once at startup and then
-// hourly, so that expired permissions are revoked promptly without requiring manual
-// intervention.
+// every minute, so that a permission granted for an hour does not outlive it by much.
 func InitExpirePermissions() {
-	schedule := "0 * * * *"
+	schedule := "* * * * *"
 
 	go func() {
+		if !ShouldRunScheduledJob() {
+			return
+		}
 		if err := ExpirePermissions(); err != nil {
 			fmt.Printf("Error revoking expired permissions at startup: %v\n", err)
 		}
@@ -93,6 +95,9 @@ func InitExpirePermissions() {
 
 	cronJob := cron.New()
 	_, err := cronJob.AddFunc(schedule, func() {
+		if !ShouldRunScheduledJob() {
+			return
+		}
 		if err := ExpirePermissions(); err != nil {
 			fmt.Printf("Error revoking expired permissions: %v\n", err)
 		}

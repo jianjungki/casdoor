@@ -15,9 +15,12 @@
 package mcpself
 
 import (
+	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
+	"github.com/casdoor/casdoor/conf"
 	"github.com/casdoor/casdoor/object"
 	"github.com/casdoor/casdoor/util"
 )
@@ -102,6 +105,11 @@ func (c *McpController) isGlobalAdmin() (bool, *object.User) {
 	return user.IsGlobalAdmin(), user
 }
 
+func (c *McpController) isOrganizationAllowed(organization string) bool {
+	isGlobalAdmin, user := c.isGlobalAdmin()
+	return isGlobalAdmin || (user != nil && user.Owner == organization)
+}
+
 func (c *McpController) getCurrentUser() *object.User {
 	var user *object.User
 	var err error
@@ -119,11 +127,7 @@ func (c *McpController) getCurrentUser() *object.User {
 
 // GetAcceptLanguage returns the Accept-Language header value
 func (c *McpController) GetAcceptLanguage() string {
-	language := c.Ctx.Request.Header.Get("Accept-Language")
-	if len(language) > 2 {
-		language = language[0:2]
-	}
-	return language
+	return conf.GetAcceptLanguage(c.Ctx.Request.Header.Get("Accept-Language"))
 }
 
 // GetTokenFromRequest extracts the Bearer token from the Authorization header
@@ -177,6 +181,27 @@ func (c *McpController) GetClaimsFromToken() *object.Claims {
 	return claims
 }
 
+// GetSessionScopes returns the scopes of the access token that AutoSigninFilter signed this session in with.
+// The session outlives the bearer request, so a cookie-only request must stay bound to the same scopes.
+func (c *McpController) GetSessionScopes() ([]string, bool) {
+	scope, ok := c.GetSession("scope").(string)
+	if !ok {
+		return nil, false
+	}
+
+	return strings.Fields(scope), true
+}
+
+// GetGrantedScopes returns the scopes the request is limited to, and false if it is not scope-limited
+func (c *McpController) GetGrantedScopes() ([]string, bool) {
+	claims := c.GetClaimsFromToken()
+	if claims != nil {
+		return GetScopesFromClaims(claims), true
+	}
+
+	return c.GetSessionScopes()
+}
+
 // GetScopesFromClaims extracts the scopes from JWT claims and returns them as a slice
 func GetScopesFromClaims(claims *object.Claims) []string {
 	if claims == nil || claims.Scope == "" {
@@ -185,4 +210,20 @@ func GetScopesFromClaims(claims *object.Claims) []string {
 
 	// Scopes are space-separated in OAuth 2.0
 	return strings.Split(claims.Scope, " ")
+}
+
+// GetResourceMetadataUrl returns the RFC 9728 metadata URL that the WWW-Authenticate challenge of an MCP request points to
+func GetResourceMetadataUrl(r *http.Request) string {
+	host := r.Host
+	scheme := "https"
+	if !strings.Contains(host, ".") {
+		// localhost:8000 or computer-name:80
+		scheme = "http"
+	}
+
+	url := fmt.Sprintf("%s://%s%s/.well-known/oauth-protected-resource", scheme, host, conf.GetBasePath())
+	if strings.HasPrefix(r.URL.Path, "/api/server/") || (object.IsBuiltinMcpPath(r.URL.Path) && r.URL.Path != "/api/mcp") {
+		url += r.URL.EscapedPath()
+	}
+	return url
 }

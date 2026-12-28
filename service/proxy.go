@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -165,7 +166,7 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		responseError(w, "CasWAF error: site not found for host: %s", r.Host)
+		responseError(w, "Casdoor site error: site not found for host: %s", r.Host)
 		return
 	}
 
@@ -189,7 +190,7 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		responseError(w, "CasWAF error: ACME HTTP-01 challenge failed, requestUri cannot match with challengeMap, requestUri = %s, challengeMap = %v", r.RequestURI, challengeMap)
+		responseError(w, "Casdoor site error: ACME HTTP-01 challenge failed, requestUri cannot match with challengeMap, requestUri = %s, challengeMap = %v", r.RequestURI, challengeMap)
 		return
 	}
 
@@ -211,48 +212,58 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !checkSiteRules(w, site, r) {
+		return
+	}
+
 	// oAuth proxy
 	if site.CasdoorApplication != "" {
-		// handle oAuth proxy
-		cookie, err := r.Cookie("casdoor_access_token")
-		if err != nil && err.Error() != "http: named cookie not present" {
-			panic(err)
-		}
+		clearUserHeaders(r)
 
-		casdoorClient, err := getCasdoorClientFromSite(site)
-		if err != nil {
-			responseError(w, "CasWAF error: getCasdoorClientFromSite() error: %s", err.Error())
-			return
-		}
-
-		if cookie == nil {
-			// not logged in
-			redirectToCasdoor(casdoorClient, w, r)
-			return
-		} else {
-			_, err = casdoorClient.ParseJwtToken(cookie.Value)
-			if err != nil {
-				responseError(w, "CasWAF error: casdoorClient.ParseJwtToken() error: %s", err.Error())
+		if !isSitePublicPath(site, r.URL) {
+			identity, result, msg := authenticateSiteRequest(site, r)
+			switch result {
+			case siteAuthNeedLogin:
+				casdoorClient, err := getCasdoorClientFromSite(site)
+				if err != nil {
+					responseError(w, "Casdoor site error: getCasdoorClientFromSite() error: %s", err.Error())
+					return
+				}
+				if _, err = r.Cookie("casdoor_access_token"); err == nil {
+					clearAccessTokenCookie(w)
+				}
+				redirectToCasdoor(casdoorClient, w, r)
+				return
+			case siteAuthForbidden:
+				responseForbidden(w, "Forbidden: %s", msg)
+				return
+			case siteAuthError:
+				responseError(w, "Casdoor site error: %s", msg)
 				return
 			}
+
+			setUserHeaders(r, identity)
 		}
 	}
 
 	host := site.GetHost()
 	if host == "" {
-		responseError(w, "CasWAF error: targetUrl should not be empty for host: %s, site = %v", r.Host, site)
+		responseError(w, "Casdoor site error: targetUrl should not be empty for host: %s, site = %v", r.Host, site)
 		return
 	}
 
+	nextHandle(w, r)
+}
+
+// evaluateSiteRules returns whether the request is allowed by the rules of the site, if not, the status code and message to respond.
+func evaluateSiteRules(site *object.Site, r *http.Request) (bool, int, string) {
 	if len(site.Rules) == 0 {
-		nextHandle(w, r)
-		return
+		return true, 0, ""
 	}
 
 	result, err := rule.CheckRules(site.Rules, r)
 	if err != nil {
-		responseError(w, "Internal Server Error: %v", err)
-		return
+		return false, http.StatusInternalServerError, fmt.Sprintf("Internal Server Error: %v", err)
 	}
 
 	reason := result.Reason
@@ -262,43 +273,78 @@ func handleRequest(w http.ResponseWriter, r *http.Request) {
 
 	switch result.Action {
 	case "", "Allow":
-		// Do not write header for Allow action, let the proxy handle it
+		return true, 0, ""
 	case "Block":
-		w.WriteHeader(result.StatusCode)
-		responseErrorWithoutCode(w, "Blocked by CasWAF: %s", reason)
-		return
+		return false, result.StatusCode, fmt.Sprintf("Blocked by Casdoor: %s", reason)
 	case "Drop":
-		w.WriteHeader(result.StatusCode)
-		responseErrorWithoutCode(w, "Dropped by CasWAF: %s", reason)
-		return
+		return false, result.StatusCode, fmt.Sprintf("Dropped by Casdoor: %s", reason)
 	default:
-		responseError(w, "Error in CasWAF: %s", reason)
-		return
+		return false, http.StatusInternalServerError, fmt.Sprintf("Casdoor site error: %s", reason)
 	}
-	nextHandle(w, r)
+}
+
+// checkSiteRules writes the response and returns false if the request is blocked by the rules of the site.
+func checkSiteRules(w http.ResponseWriter, site *object.Site, r *http.Request) bool {
+	isAllowed, statusCode, msg := evaluateSiteRules(site, r)
+	if !isAllowed {
+		w.WriteHeader(statusCode)
+		responseErrorWithoutCode(w, "%s", msg)
+	}
+	return isAllowed
+}
+
+// isSitePublicPath reports whether the path is one of the site's public paths or under one of them.
+// A public path of "/" is the whole site, any other one must contain both the decoded and the escaped path.
+func isSitePublicPath(site *object.Site, u *url.URL) bool {
+	for _, publicPath := range site.PublicPaths {
+		publicPath = strings.TrimSpace(publicPath)
+		if !strings.HasPrefix(publicPath, "/") {
+			continue
+		}
+
+		publicPath = strings.TrimSuffix(publicPath, "/")
+		if publicPath == "" || isPathUnder(u.Path, publicPath) && isPathUnder(u.EscapedPath(), publicPath) {
+			return true
+		}
+	}
+	return false
+}
+
+// isPathUnder reports whether the path is in the canonical form and is the public path or under it.
+func isPathUnder(urlPath string, publicPath string) bool {
+	if !strings.HasPrefix(urlPath, "/") || strings.Contains(urlPath, "\\") {
+		return false
+	}
+	if cleanPath := path.Clean(urlPath); cleanPath != urlPath && cleanPath+"/" != urlPath {
+		return false
+	}
+	return urlPath == publicPath || strings.HasPrefix(urlPath, publicPath+"/")
 }
 
 func nextHandle(w http.ResponseWriter, r *http.Request) {
 	site := getSiteByDomainWithWww(r.Host)
 	host := site.GetHost()
 	if site.SslMode == "Static Folder" {
-		var path string
-		if r.RequestURI != "/" {
-			path = filepath.Join(host, r.RequestURI)
-		} else {
-			path = filepath.Join(host, "/index.htm")
-			if !util.FileExist(path) {
-				path = filepath.Join(host, "/index.html")
-				if !util.FileExist(path) {
-					path = filepath.Join(host, r.RequestURI)
-				}
-			}
-		}
-		http.ServeFile(w, r, path)
+		http.ServeFile(w, r, getStaticFolderPath(host, r.URL.Path))
 	} else {
 		targetUrl := joinPath(site.GetHost(), r.RequestURI)
 		forwardHandler(targetUrl, w, r)
 	}
+}
+
+func getStaticFolderPath(folder string, urlPath string) string {
+	if urlPath != "/" {
+		return filepath.Join(folder, urlPath)
+	}
+
+	path := filepath.Join(folder, "/index.htm")
+	if !util.FileExist(path) {
+		path = filepath.Join(folder, "/index.html")
+		if !util.FileExist(path) {
+			path = filepath.Join(folder, urlPath)
+		}
+	}
+	return path
 }
 
 func Start() {
@@ -317,7 +363,7 @@ func Start() {
 	}
 
 	go func() {
-		fmt.Printf("CasWAF gateway running on: http://127.0.0.1:%d\n", gatewayHttpPort)
+		fmt.Printf("Casdoor site proxy running on: http://127.0.0.1:%d\n", gatewayHttpPort)
 		err := http.ListenAndServe(fmt.Sprintf(":%d", gatewayHttpPort), serverMux)
 		if err != nil {
 			logs.Error(err)
@@ -325,7 +371,7 @@ func Start() {
 	}()
 
 	go func() {
-		fmt.Printf("CasWAF gateway running on: https://127.0.0.1:%d\n", gatewayHttpsPort)
+		fmt.Printf("Casdoor site proxy running on: https://127.0.0.1:%d\n", gatewayHttpsPort)
 		server := &http.Server{
 			Handler: serverMux,
 			Addr:    fmt.Sprintf(":%d", gatewayHttpsPort),

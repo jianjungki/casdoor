@@ -9,6 +9,7 @@ import {Switch} from "@/components/ui/switch";
 import {Tabs, TabsContent, TabsList, TabsTrigger} from "@/components/ui/tabs";
 import {Loading} from "@/components/common/Loading";
 import {MultiSelect} from "@/components/common/MultiSelect";
+import {MfaItemsTable} from "@/components/auth/mfa/MfaItemsTable";
 import {NavItemTree, WidgetItemTree} from "@/components/common/NavItemTree";
 import {SearchableSelect} from "@/components/common/SearchableSelect";
 import {SelectField} from "@/components/common/SelectField";
@@ -28,20 +29,21 @@ import {TransactionTable} from "@/components/user/TransactionTable";
 import * as OrganizationBackend from "@/backend/OrganizationBackend";
 import * as TransactionBackend from "@/backend/TransactionBackend";
 import * as Setting from "@/lib/setting";
+import {EditionNotice} from "@/components/common/EditionNotice";
+import {SecurityPolicyTab} from "@/ee/components/organization/SecurityPolicyTab";
+import {EnterprisePolicyTab} from "@/ee/components/organization/EnterprisePolicyTab";
+import {OrganizationDeviceTrustTab} from "@/components/organization/OrganizationDeviceTrustTab";
+import {PortalTab} from "@/ee/components/organization/PortalTab";
 
-const PASSWORD_TYPES = ["plain", "salt", "sha512-salt", "md5-salt", "bcrypt", "pbkdf2-salt", "argon2id", "pbkdf2-django"];
+const PASSWORD_TYPES = ["plain", "salt", "sha512-salt", "md5-salt", "bcrypt", "pbkdf2-salt", "argon2id", "pbkdf2-django", "pbkdf2-sm3"];
 const TOKEN_FORMATS = ["JWT", "JWT-Empty", "JWT-Custom", "JWT-Standard"];
 const OBFUSCATOR_TYPES = ["Plain", "AES", "DES"];
 const VIEW_RULES = ["Public", "Self", "Admin"];
 const MODIFY_RULES = ["Self", "Admin", "Immutable"];
 /** an item only an admin may see is not one the user can be allowed to modify */
 const ADMIN_MODIFY_RULES = ["Admin", "Immutable"];
-/** `general:Optional` and friends do not exist; the antd table uses these. */
-const MFA_RULES: Record<string, string> = {
-  "Optional": "organization:Optional",
-  "Prompted": "organization:Prompt",
-  "Required": "organization:Required",
-};
+const REGEX_ACCOUNT_ITEMS = ["Display name", "Password", "Email", "Phone", "Location", "Title", "Homepage", "Bio",
+  "Gender", "Birthday", "Education", "ID card", "ID card type"];
 
 function passwordOptions() {
   return [
@@ -188,6 +190,10 @@ export default function OrganizationEditPage() {
           <TabsTrigger value="basic">{i18next.t("application:Basic")}</TabsTrigger>
           <TabsTrigger value="password">{i18next.t("general:Password type")}</TabsTrigger>
           <TabsTrigger value="account">{i18next.t("organization:Account items")}</TabsTrigger>
+          <TabsTrigger value="security">{i18next.t("application:Security")}</TabsTrigger>
+          <TabsTrigger value="device-trust">{i18next.t("organization:Device trust")}</TabsTrigger>
+          <TabsTrigger value="portal">{i18next.t("portal:Portal")}</TabsTrigger>
+          <TabsTrigger value="enterprise">{i18next.t("general:Compliance")}</TabsTrigger>
           <TabsTrigger value="advanced">{i18next.t("provider:Advanced")}</TabsTrigger>
         </TabsList>
 
@@ -310,6 +316,12 @@ export default function OrganizationEditPage() {
           <FormRow labelKey="organization:Tags">
             <TagsInput value={organization.tags ?? []} onChange={(value) => update("tags", value)} />
           </FormRow>
+          <FormRow labelKey="organization:Blocked email domains">
+            <TagsInput value={organization.blockedEmailDomains ?? []} onChange={(value) => update("blockedEmailDomains", value)} />
+          </FormRow>
+          <FormRow labelKey="organization:Block disposable emails">
+            <Switch checked={!!organization.blockDisposableEmails} onCheckedChange={(v) => update("blockDisposableEmails", v)} />
+          </FormRow>
           <FormRow labelKey="general:Enable tour">
             <Switch checked={!!organization.enableTour} onCheckedChange={(v) => update("enableTour", v)} />
           </FormRow>
@@ -318,7 +330,19 @@ export default function OrganizationEditPage() {
           </FormRow>
           <FormRow labelKey="organization:Enable exclusive signin across applications">
             <Switch checked={!!organization.enableExclusiveSignin} onCheckedChange={(v) => update("enableExclusiveSignin", v)} />
+            {organization.enableExclusiveSignin ? <EditionNotice /> : null}
           </FormRow>
+          {organization.enableExclusiveSignin ? (
+            <FormRow labelKey="application:Max sessions">
+              <Input
+                type="number"
+                min={1}
+                placeholder="1"
+                value={organization.maxSessions || ""}
+                onChange={(e) => update("maxSessions", Setting.myParseInt(e.target.value))}
+              />
+            </FormRow>
+          ) : null}
           <FormRow labelKey="organization:Disable console">
             <Switch checked={!!organization.disableConsole} onCheckedChange={(v) => update("disableConsole", v)} />
           </FormRow>
@@ -331,6 +355,7 @@ export default function OrganizationEditPage() {
               onChange={(value) => update("passwordType", value)}
               options={PASSWORD_TYPES.map((item) => ({id: item, name: item}))}
             />
+            {organization.passwordType === "pbkdf2-sm3" ? <EditionNotice edition="Enterprise" /> : null}
           </FormRow>
           <FormRow labelKey="general:Password salt">
             <Input value={organization.passwordSalt ?? ""} onChange={(e) => update("passwordSalt", e.target.value)} />
@@ -400,47 +425,7 @@ export default function OrganizationEditPage() {
             />
           </FormRow>
           <FormRow block labelKey="general:MFA items">
-            <EditableTable
-              rows={organization.mfaItems ?? []}
-              onChange={(rows) => update("mfaItems", rows)}
-              newRow={() => ({name: "Email", rule: "Optional"})}
-              columns={[
-                {
-                  key: "name",
-                  title: i18next.t("general:Name"),
-                  width: 220,
-                  render: (row: any, _index, patch) => (
-                    <SelectField
-                      value={row.name}
-                      onChange={(value) => patch({name: value})}
-                      options={["Email", "SMS", "TOTP"].map((item) => ({id: item, name: item}))}
-                    />
-                  ),
-                },
-                {
-                  key: "rule",
-                  title: i18next.t("application:Rule"),
-                  width: 220,
-                  render: (row: any, _index, patch) => (
-                    <SelectField
-                      value={row.rule}
-                      onChange={(value) => {
-                        // exactly one factor may be mandatory, as the antd table enforces
-                        const required = (organization.mfaItems ?? []).filter(
-                          (item: any) => item.rule === "Required",
-                        ).length;
-                        if (value === "Required" && required >= 1 && row.rule !== "Required") {
-                          Setting.showMessage("error", i18next.t("general:Only 1 MFA method can be required"));
-                          return;
-                        }
-                        patch({rule: value});
-                      }}
-                      options={Object.entries(MFA_RULES).map(([id, key]) => ({id, name: i18next.t(key)}))}
-                    />
-                  ),
-                },
-              ]}
-            />
+            <MfaItemsTable rows={organization.mfaItems} onChange={(rows) => update("mfaItems", rows)} />
           </FormRow>
         </TabsContent>
 
@@ -449,14 +434,23 @@ export default function OrganizationEditPage() {
             <EditableTable
               rows={organization.accountItems ?? []}
               onChange={(rows) => update("accountItems", rows)}
-              newRow={() => ({name: "Please select an account item", visible: true, viewRule: "Public", modifyRule: "Self"})}
+              newRow={() => ({name: "Please select an account item", visible: true, viewRule: "Public", modifyRule: "Self", tab: ""})}
               rowKey={(row: any, index) => `${row.name}-${index}`}
               columns={[
                 {
                   key: "name",
                   title: i18next.t("general:Name"),
                   width: 260,
-                  render: (row: any) => <span className="text-sm">{row.name}</span>,
+                  render: (row: any, _index, patch) => (
+                    <SelectField
+                      value={row.name}
+                      onChange={(value) => patch({name: value})}
+                      options={Setting.GetTranslatedUserItems()
+                        .filter((item) => item.name === row.name ||
+                          !(organization.accountItems ?? []).some((other: any) => other.name === item.name))
+                        .map((item) => ({id: item.name, name: item.label}))}
+                    />
+                  ),
                 },
                 {
                   key: "visible",
@@ -465,6 +459,27 @@ export default function OrganizationEditPage() {
                   render: (row: any, _index, patch) => (
                     <Switch checked={!!row.visible} onCheckedChange={(v) => patch({visible: v})} />
                   ),
+                },
+                {
+                  key: "tab",
+                  title: i18next.t("general:Tab"),
+                  width: 150,
+                  render: (row: any, _index, patch) => (
+                    <Input
+                      value={row.tab ?? ""}
+                      placeholder={i18next.t("general:Default")}
+                      onChange={(e) => patch({tab: e.target.value})}
+                    />
+                  ),
+                },
+                {
+                  key: "regex",
+                  title: i18next.t("signup:Regex"),
+                  width: 200,
+                  render: (row: any, _index, patch) =>
+                    REGEX_ACCOUNT_ITEMS.includes(row.name) ? (
+                      <Input value={row.regex ?? ""} onChange={(e) => patch({regex: e.target.value})} />
+                    ) : null,
                 },
                 {
                   key: "viewRule",
@@ -498,6 +513,20 @@ export default function OrganizationEditPage() {
           </FormRow>
         </TabsContent>
 
+        <TabsContent value="security" className={formGridClass}>
+          <SecurityPolicyTab owner={organization.name} policy={organization.securityPolicy} onChange={(policy) => update("securityPolicy", policy)} />
+        </TabsContent>
+        <TabsContent value="device-trust" className={formGridClass}>
+          <OrganizationDeviceTrustTab owner={organization.name} policy={organization.deviceTrust} onChange={(policy) => update("deviceTrust", policy)} />
+        </TabsContent>
+
+        <TabsContent value="portal" className={formGridClass}>
+          <PortalTab owner={organization.name} portal={organization.portal} onChange={(portal) => update("portal", portal)} />
+        </TabsContent>
+        <TabsContent value="enterprise" className={formGridClass}>
+          <EnterprisePolicyTab owner={organization.name} policy={organization.enterprisePolicy} onChange={(policy) => update("enterprisePolicy", policy)} />
+        </TabsContent>
+
         <TabsContent value="advanced" className={formGridClass}>
           <FormRow labelKey="organization:Default token format">
             <SelectField
@@ -523,6 +552,12 @@ export default function OrganizationEditPage() {
             <Switch
               checked={!!organization.useEmailAsUsername}
               onCheckedChange={(v) => update("useEmailAsUsername", v)}
+            />
+          </FormRow>
+          <FormRow labelKey="organization:Use organization issuer">
+            <Switch
+              checked={!!organization.useOrganizationIssuer}
+              onCheckedChange={(v) => update("useOrganizationIssuer", v)}
             />
           </FormRow>
           <FormRow labelKey="organization:Use permanent avatar">
@@ -559,6 +594,19 @@ export default function OrganizationEditPage() {
               onChange={(e) => update("ipWhitelist", e.target.value)}
             />
           </FormRow>
+          <FormRow labelKey="organization:Trusted database hosts">
+            <Input
+              value={organization.trustedDbHosts ?? ""}
+              disabled={!Setting.isAdminUser(account)}
+              onChange={(e) => update("trustedDbHosts", e.target.value)}
+            />
+          </FormRow>
+          {organization.name !== "built-in" ? (
+            <FormRow labelKey="organization:Trusted organization">
+              <Switch checked={!!organization.isTrusted} disabled={!Setting.isAdminUser(account)} onCheckedChange={(v) => update("isTrusted", v)} />
+              {organization.isTrusted ? <EditionNotice /> : null}
+            </FormRow>
+          ) : null}
           <FormRow labelKey="organization:Init score">
             <Input
               type="number"
@@ -622,6 +670,96 @@ export default function OrganizationEditPage() {
               onChange={(value) => update("ldapAttributes", value)}
               options={Setting.getUserCommonFields().map((item: string) => ({value: item, label: item}))}
             />
+          </FormRow>
+          <FormRow labelKey="organization:Enable LDAP password">
+            {organization.enableLdapPassword || !Setting.isAdminUser(account) ? (
+              <Switch
+                checked={!!organization.enableLdapPassword}
+                disabled={!Setting.isAdminUser(account)}
+                onCheckedChange={(v) => update("enableLdapPassword", v)}
+              />
+            ) : (
+              <ConfirmButton
+                variant="ghost"
+                size="iconSm"
+                destructive={false}
+                title={i18next.t("organization:Enable LDAP password warning")}
+                onConfirm={() => update("enableLdapPassword", true)}
+              >
+                <Switch checked={false} className="pointer-events-none" />
+              </ConfirmButton>
+            )}
+          </FormRow>
+          <FormRow labelKey="organization:Enable RADIUS">
+            <Switch
+              checked={!!organization.enableRadius}
+              disabled={!Setting.isAdminUser(account)}
+              onCheckedChange={(v) => update("enableRadius", v)}
+            />
+          </FormRow>
+          <FormRow labelKey="organization:Skip MFA for RADIUS">
+            <Switch
+              checked={!!organization.disableRadiusMfa}
+              disabled={!Setting.isAdminUser(account)}
+              onCheckedChange={(v) => update("disableRadiusMfa", v)}
+            />
+          </FormRow>
+          <FormRow labelKey="organization:Enable dynamic client registration">
+            <Switch
+              checked={!!organization.dcrPolicy && organization.dcrPolicy !== "disabled"}
+              disabled={!Setting.isAdminUser(account)}
+              onCheckedChange={(v) => update("dcrPolicy", v ? "open" : "disabled")}
+            />
+          </FormRow>
+          <FormRow labelKey="organization:Trusted ID-JAG issuers" block>
+            <EditableTable
+              rows={organization.idJagIssuers ?? []}
+              onChange={(rows) => update("idJagIssuers", rows)}
+              newRow={() => ({issuer: "", jwksUri: "", subject: "", audience: "", user: ""})}
+              disabled={!Setting.isAdminUser(account)}
+              columns={[
+                {
+                  key: "issuer",
+                  title: i18next.t("application:Issuer"),
+                  width: "34%",
+                  render: (row: any, _i, patch) => (
+                    <Input
+                      value={row.issuer ?? ""}
+                      placeholder="https://your-org.okta.com"
+                      aria-invalid={!(row.issuer ?? "").trim()}
+                      disabled={!Setting.isAdminUser(account)}
+                      onChange={(e) => patch({issuer: e.target.value})}
+                    />
+                  ),
+                },
+                {
+                  key: "jwksUri",
+                  title: i18next.t("application:JWKS URL"),
+                  width: "34%",
+                  render: (row: any, _i, patch) => (
+                    <Input
+                      value={row.jwksUri ?? ""}
+                      placeholder={i18next.t("application:Discovered from the issuer if empty")}
+                      disabled={!Setting.isAdminUser(account)}
+                      onChange={(e) => patch({jwksUri: e.target.value})}
+                    />
+                  ),
+                },
+                {
+                  key: "user",
+                  title: i18next.t("general:User"),
+                  render: (row: any, _i, patch) => (
+                    <Input
+                      value={row.user ?? ""}
+                      placeholder="{email}"
+                      disabled={!Setting.isAdminUser(account)}
+                      onChange={(e) => patch({user: e.target.value})}
+                    />
+                  ),
+                },
+              ]}
+            />
+            {(organization.idJagIssuers ?? []).length > 0 ? <EditionNotice /> : null}
           </FormRow>
           <FormRow labelKey="organization:Admin navbar items" block>
             <NavItemTree

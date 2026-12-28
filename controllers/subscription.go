@@ -43,7 +43,7 @@ func (c *ApiController) GetSubscriptions() {
 		var subscriptions []*object.Subscription
 		var err error
 
-		if c.IsAdmin() {
+		if c.IsAdminOfOrganization(owner) {
 			// If field is "user", filter by that user even for admins
 			if field == "user" && value != "" {
 				subscriptions, err = object.GetSubscriptionsByUser(owner, value)
@@ -51,10 +51,8 @@ func (c *ApiController) GetSubscriptions() {
 				subscriptions, err = object.GetSubscriptions(owner)
 			}
 		} else {
-			user := c.GetSessionUsername()
-			_, userName, userErr := util.GetOwnerAndNameFromIdWithError(user)
-			if userErr != nil {
-				c.ResponseError(userErr.Error())
+			userName, ok := c.requireSessionUserNameOf(owner)
+			if !ok {
 				return
 			}
 			subscriptions, err = object.GetSubscriptionsByUser(owner, userName)
@@ -68,11 +66,9 @@ func (c *ApiController) GetSubscriptions() {
 		c.ResponseOk(subscriptions)
 	} else {
 		limit := util.ParseInt(limit)
-		if !c.IsAdmin() {
-			user := c.GetSessionUsername()
-			_, userName, userErr := util.GetOwnerAndNameFromIdWithError(user)
-			if userErr != nil {
-				c.ResponseError(userErr.Error())
+		if !c.IsAdminOfOrganization(owner) {
+			userName, ok := c.requireSessionUserNameOf(owner)
+			if !ok {
 				return
 			}
 
@@ -126,6 +122,17 @@ func (c *ApiController) GetSubscription() {
 		return
 	}
 
+	if subscription != nil && !c.IsAdminOfOrganization(subscription.Owner) {
+		userName, ok := c.requireSessionUserNameOf(subscription.Owner)
+		if !ok {
+			return
+		}
+		if subscription.User != userName {
+			c.ResponseError(c.T("auth:Unauthorized operation"))
+			return
+		}
+	}
+
 	c.ResponseOk(subscription)
 }
 
@@ -147,7 +154,44 @@ func (c *ApiController) UpdateSubscription() {
 		return
 	}
 
-	c.Data["json"] = wrapActionResponse(object.UpdateSubscription(id, &subscription))
+	c.Data["json"] = WrapActionResponse(object.UpdateSubscription(id, &subscription))
+	c.ServeJSON()
+}
+
+// SetSubscriptionAutoRenew
+// @Title SetSubscriptionAutoRenew
+// @Tag Subscription API
+// @Description turn the auto renewal of a subscription on or off
+// @Param   id     query    string  true        "The id ( owner/name ) of the subscription"
+// @Param   autoRenew     query    string  true        "true or false"
+// @Success 200 {object} controllers.Response The Response object
+// @router /set-subscription-auto-renew [post]
+func (c *ApiController) SetSubscriptionAutoRenew() {
+	id := c.Ctx.Input.Query("id")
+	autoRenew := c.Ctx.Input.Query("autoRenew") == "true"
+
+	subscription, err := object.GetSubscription(id)
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+	if subscription == nil {
+		c.ResponseError(fmt.Sprintf(c.T("auth:The subscription: %s does not exist"), id))
+		return
+	}
+
+	if !c.IsAdminOfOrganization(subscription.Owner) {
+		userName, ok := c.requireSessionUserNameOf(subscription.Owner)
+		if !ok {
+			return
+		}
+		if subscription.User == "" || subscription.User != userName {
+			c.ResponseError(c.T("auth:Unauthorized operation"))
+			return
+		}
+	}
+
+	c.Data["json"] = WrapActionResponse(object.SetSubscriptionAutoRenew(subscription, autoRenew))
 	c.ServeJSON()
 }
 
@@ -199,7 +243,7 @@ func (c *ApiController) AddSubscription() {
 		}
 	}
 
-	c.Data["json"] = wrapActionResponse(object.AddSubscription(&subscription))
+	c.Data["json"] = WrapActionResponse(object.AddSubscription(&subscription))
 	c.ServeJSON()
 }
 
@@ -218,6 +262,6 @@ func (c *ApiController) DeleteSubscription() {
 		return
 	}
 
-	c.Data["json"] = wrapActionResponse(object.DeleteSubscription(&subscription))
+	c.Data["json"] = WrapActionResponse(object.DeleteSubscription(&subscription))
 	c.ServeJSON()
 }

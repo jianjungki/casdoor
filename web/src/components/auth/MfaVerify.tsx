@@ -5,6 +5,8 @@ import {Checkbox} from "@/components/ui/checkbox";
 import {Input} from "@/components/ui/input";
 import {Label} from "@/components/ui/label";
 import {SendCodeInput} from "@/components/auth/SendCodeInput";
+import {CodeInput} from "@/components/auth/CodeInput";
+import {PushWait} from "@/ee/components/auth/mfa/PushWait";
 import * as AuthBackend from "@/backend/AuthBackend";
 import * as Setting from "@/lib/setting";
 import {
@@ -40,6 +42,8 @@ function getSwitchLabel(mfaType: string) {
     return i18next.t("mfa:Use Authenticator App");
   case EmailMfaType:
     return i18next.t("mfa:Use Email");
+  case PushMfaType:
+    return i18next.t("mfa:Use phone confirmation");
   default:
     return "";
   }
@@ -77,7 +81,13 @@ export function MfaVerify({formValues, authParams, mfaProps, application, onSucc
   );
   const selected = factors.find((item) => item.mfaType === selectedType) ?? factors[0];
 
+  // a wrong code is cleared, otherwise retyping it over the filled boxes posts it again on every digit
+  const postingRef = React.useRef(false);
   const post = (extra: Record<string, any>) => {
+    if (postingRef.current) {
+      return;
+    }
+    postingRef.current = true;
     setLoading(true);
     const values = {...formValues, password: "", username: "", mfaType: selected?.mfaType, ...extra};
     const loginFunction = formValues.type === "cas" ? AuthBackend.loginCas : AuthBackend.login;
@@ -87,10 +97,16 @@ export function MfaVerify({formValues, authParams, mfaProps, application, onSucc
           onSuccess(res);
         } else {
           Setting.showMessage("error", res.msg);
+          if (extra.passcode !== undefined && selected?.mfaType !== PushMfaType) {
+            setPasscode("");
+          }
         }
       })
       .catch((err: any) => Setting.showMessage("error", err.message))
-      .finally(() => setLoading(false));
+      .finally(() => {
+        postingRef.current = false;
+        setLoading(false);
+      });
   };
 
   if (useRecovery) {
@@ -111,13 +127,18 @@ export function MfaVerify({formValues, authParams, mfaProps, application, onSucc
           {i18next.t("forget:Verify")}
         </Button>
         <Button variant="link" className="w-full" onClick={() => setUseRecovery(false)}>
-          {i18next.t("mfa:Have problems?")} {i18next.t("mfa:Use SMS verification code")}
+          {getSwitchLabel(selected?.mfaType) || i18next.t("general:Back")}
         </Button>
       </div>
     );
   }
 
   const isCodeType = selected?.mfaType === SmsMfaType || selected?.mfaType === EmailMfaType;
+  const verifyComplete = () => {
+    if (!loading) {
+      post({passcode, enableMfaRemember: remember});
+    }
+  };
 
   // The antd MfaAuthVerifyForm branches on the factor: SMS/email get a "Get Code"
   // field, TOTP an authenticator code, push the code from the notification, and
@@ -160,7 +181,19 @@ export function MfaVerify({formValues, authParams, mfaProps, application, onSucc
             countryCode={selected?.countryCode ?? ""}
             application={application}
             applicationId={Setting.getApplicationName(application)}
+            onComplete={verifyComplete}
           />
+        </>
+      ) : selected?.mfaType === PushMfaType ? (
+        <PushWait
+          key={selected?.mfaType}
+          application={Setting.getApplicationName(application)}
+          onApproved={(challengeId) => post({passcode: challengeId, enableMfaRemember: remember})}
+        />
+      ) : selected?.mfaType === TotpMfaType ? (
+        <>
+          <p className="text-sm text-muted-foreground">{prompt}</p>
+          <CodeInput autoFocus value={passcode} onChange={setPasscode} onComplete={verifyComplete} />
         </>
       ) : (
         <>
@@ -188,9 +221,11 @@ export function MfaVerify({formValues, authParams, mfaProps, application, onSucc
         </Label>
       </div>
 
-      <Button className="w-full" loading={loading} onClick={() => post({passcode, enableMfaRemember: remember})}>
-        {i18next.t("mfa:Verify Code")}
-      </Button>
+      {selected?.mfaType !== PushMfaType ? (
+        <Button className="w-full" loading={loading} onClick={() => post({passcode, enableMfaRemember: remember})}>
+          {i18next.t("mfa:Verify Code")}
+        </Button>
+      ) : null}
       {factors
         .filter((item) => item.mfaType !== selected?.mfaType && getSwitchLabel(item.mfaType))
         .map((item) => (

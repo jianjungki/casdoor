@@ -77,19 +77,25 @@ type Organization struct {
 	DefaultTokenFields     []string   `xorm:"varchar(1000)" json:"defaultTokenFields"`
 	UserTypes              []string   `xorm:"mediumtext" json:"userTypes"`
 	Tags                   []string   `xorm:"mediumtext" json:"tags"`
+	BlockedEmailDomains    []string   `xorm:"mediumtext" json:"blockedEmailDomains"`
+	BlockDisposableEmails  bool       `xorm:"bool" json:"blockDisposableEmails"`
 	Languages              []string   `xorm:"varchar(255)" json:"languages"`
 	ThemeData              *ThemeData `xorm:"json" json:"themeData"`
 	MasterPassword         string     `xorm:"varchar(200)" json:"masterPassword"`
 	DefaultPassword        string     `xorm:"varchar(200)" json:"defaultPassword"`
 	MasterVerificationCode string     `xorm:"varchar(100)" json:"masterVerificationCode"`
 	IpWhitelist            string     `xorm:"varchar(200)" json:"ipWhitelist"`
+	TrustedDbHosts         string     `xorm:"varchar(500)" json:"trustedDbHosts"`
+	IsTrusted              bool       `xorm:"bool" json:"isTrusted"`
 	InitScore              int        `json:"initScore"`
 	EnableSoftDeletion     bool       `json:"enableSoftDeletion"`
 	IsProfilePublic        bool       `json:"isProfilePublic"`
 	UseEmailAsUsername     bool       `json:"useEmailAsUsername"`
+	UseOrganizationIssuer  bool       `json:"useOrganizationIssuer"`
 	EnableTour             bool       `json:"enableTour"`
 	DisableSignin          bool       `json:"disableSignin"`
 	EnableExclusiveSignin  bool       `json:"enableExclusiveSignin"`
+	MaxSessions            int        `json:"maxSessions"`
 	DisableConsole         bool       `json:"disableConsole"`
 	IpRestriction          string     `json:"ipRestriction"`
 	NavItems               []string   `xorm:"mediumtext" json:"navItems"`
@@ -101,9 +107,18 @@ type Organization struct {
 	AccountMenu        string         `xorm:"varchar(20)" json:"accountMenu"`
 	AccountItems       []*AccountItem `xorm:"mediumtext" json:"accountItems"`
 
-	DcrPolicy string `xorm:"varchar(100)" json:"dcrPolicy"`
+	DcrPolicy    string                 `xorm:"varchar(100)" json:"dcrPolicy"`
+	IdJagIssuers []*FederatedCredential `xorm:"mediumtext" json:"idJagIssuers"`
 
-	LdapAttributes []string `xorm:"mediumtext" json:"ldapAttributes"`
+	SecurityPolicy   *SecurityPolicy    `xorm:"json" json:"securityPolicy"`
+	EnterprisePolicy *EnterprisePolicy  `xorm:"json" json:"enterprisePolicy"`
+	DeviceTrust      *DeviceTrustPolicy `xorm:"json" json:"deviceTrust"`
+	Portal           *PortalConfig      `xorm:"json" json:"portal"`
+
+	LdapAttributes     []string `xorm:"mediumtext" json:"ldapAttributes"`
+	EnableLdapPassword bool     `xorm:"bool" json:"enableLdapPassword"`
+	EnableRadius       bool     `xorm:"bool" json:"enableRadius"`
+	DisableRadiusMfa   bool     `xorm:"bool" json:"disableRadiusMfa"`
 
 	KerberosRealm       string `xorm:"varchar(200)" json:"kerberosRealm"`
 	KerberosKdcHost     string `xorm:"varchar(200)" json:"kerberosKdcHost"`
@@ -208,10 +223,15 @@ func GetMaskedOrganization(isAdmin bool, organization *Organization, errs ...err
 	if organization.MasterVerificationCode != "" {
 		organization.MasterVerificationCode = "***"
 	}
+	if organization.KerberosKeytab != "" {
+		organization.KerberosKeytab = "***"
+	}
+	if organization.SecurityPolicy != nil && organization.SecurityPolicy.PasswordMigrationSecret != "" {
+		policy := *organization.SecurityPolicy
+		policy.PasswordMigrationSecret = "***"
+		organization.SecurityPolicy = &policy
+	}
 	if !isAdmin {
-		if organization.PasswordObfuscatorKey != "" {
-			organization.PasswordObfuscatorKey = "***"
-		}
 		if organization.PasswordSalt != "" {
 			organization.PasswordSalt = "***"
 		}
@@ -248,7 +268,7 @@ func (organization *Organization) hashMasterPassword() {
 	}
 }
 
-func UpdateOrganization(id string, organization *Organization, isGlobalAdmin bool) (bool, error) {
+func UpdateOrganization(id string, organization *Organization, isGlobalAdmin bool, lang string) (bool, error) {
 	owner, name, err := util.GetOwnerAndNameFromIdWithError(id)
 	if err != nil {
 		return false, err
@@ -260,12 +280,29 @@ func UpdateOrganization(id string, organization *Organization, isGlobalAdmin boo
 		return false, nil
 	}
 
+	if !isGlobalAdmin && organization.DefaultApplication != org.DefaultApplication {
+		err = checkDefaultApplication(org.Name, organization.DefaultApplication, lang)
+		if err != nil {
+			return false, err
+		}
+	}
+
 	if name == "built-in" {
 		organization.Name = name
 	}
 
+	organization.Owner = org.Owner
+	if organization.PasswordType == "" {
+		organization.PasswordType = org.PasswordType
+	}
+
 	if name != organization.Name {
-		err := organizationChangeTrigger(name, organization.Name)
+		err = checkReservedOrganizationName(organization.Name)
+		if err != nil {
+			return false, err
+		}
+
+		err = organizationChangeTrigger(name, organization.Name)
 		if err != nil {
 			return false, err
 		}
@@ -274,9 +311,20 @@ func UpdateOrganization(id string, organization *Organization, isGlobalAdmin boo
 	organization.hashMasterPassword()
 
 	if !isGlobalAdmin {
+		organization.TrustedDbHosts = org.TrustedDbHosts
+		organization.IsTrusted = org.IsTrusted
 		organization.NavItems = org.NavItems
 		organization.UserNavItems = org.UserNavItems
 		organization.WidgetItems = org.WidgetItems
+		organization.OrgBalance = org.OrgBalance
+		organization.UserBalance = org.UserBalance
+		organization.BalanceCredit = org.BalanceCredit
+		organization.BalanceCurrency = org.BalanceCurrency
+		organization.EnableLdapPassword = org.EnableLdapPassword
+		organization.EnableRadius = org.EnableRadius
+		organization.DisableRadiusMfa = org.DisableRadiusMfa
+		organization.DcrPolicy = org.DcrPolicy
+		organization.IdJagIssuers = org.IdJagIssuers
 	}
 
 	session := ormer.Engine.ID(core.PK{owner, name}).AllCols()
@@ -290,16 +338,68 @@ func UpdateOrganization(id string, organization *Organization, isGlobalAdmin boo
 	if organization.MasterVerificationCode == "***" {
 		session.Omit("master_verification_code")
 	}
+	if organization.KerberosKeytab == "***" {
+		session.Omit("kerberos_keytab")
+	}
+	if organization.PasswordSalt == "***" {
+		session.Omit("password_salt")
+	}
+	if organization.SecurityPolicy != nil && organization.SecurityPolicy.PasswordMigrationSecret == "***" && org.SecurityPolicy != nil {
+		organization.SecurityPolicy.PasswordMigrationSecret = org.SecurityPolicy.PasswordMigrationSecret
+	}
 
 	affected, err := session.Update(organization)
 	if err != nil {
 		return false, err
 	}
+	clearSecurityPolicyCache(name)
+	clearDeviceTrustPolicyCache(name)
 
 	return affected != 0, nil
 }
 
+func checkDefaultApplication(organizationName string, applicationName string, lang string) error {
+	if applicationName == "" {
+		return nil
+	}
+
+	application := &Application{Owner: "admin", Name: applicationName}
+	existed, err := ormer.Engine.Cols("organization", "is_shared").Get(application)
+	if err != nil {
+		return err
+	}
+	if !existed || (application.Organization != organizationName && !application.IsShared) {
+		return fmt.Errorf("%s", i18n.Translate(lang, "auth:Unauthorized operation"))
+	}
+	return nil
+}
+
+var reservedOrganizationNames = []string{"admin", "app"}
+
+func checkReservedOrganizationName(name string) error {
+	if util.InSlice(reservedOrganizationNames, name) {
+		return fmt.Errorf("the organization name: %s is reserved", name)
+	}
+	return nil
+}
+
+func CheckPasswordObfuscator(passwordObfuscatorType string, passwordObfuscatorKey string, lang string) error {
+	keyLength, err := util.CheckPasswordObfuscator(passwordObfuscatorType, passwordObfuscatorKey)
+	if err == nil {
+		return nil
+	}
+	if keyLength == 0 {
+		return fmt.Errorf(i18n.Translate(lang, "organization:Unsupported password obfuscator: %s"), passwordObfuscatorType)
+	}
+	return fmt.Errorf(i18n.Translate(lang, "organization:The %s password obfuscator key should be %d hexadecimal characters"), passwordObfuscatorType, keyLength)
+}
+
 func AddOrganization(organization *Organization) (bool, error) {
+	err := checkReservedOrganizationName(organization.Name)
+	if err != nil {
+		return false, err
+	}
+
 	// there is no previous record for a new organization, so the masked values mean "empty"
 	if organization.MasterPassword == "***" {
 		organization.MasterPassword = ""
@@ -310,6 +410,14 @@ func AddOrganization(organization *Organization) (bool, error) {
 	if organization.MasterVerificationCode == "***" {
 		organization.MasterVerificationCode = ""
 	}
+	if organization.KerberosKeytab == "***" {
+		organization.KerberosKeytab = ""
+	}
+
+	organization.Owner = "admin"
+	if organization.PasswordType == "" {
+		organization.PasswordType = "bcrypt"
+	}
 
 	organization.hashMasterPassword()
 
@@ -319,6 +427,75 @@ func AddOrganization(organization *Organization) (bool, error) {
 	}
 
 	return affected != 0, nil
+}
+
+// AddDefaultApplication gives a new organization its first application, so that users can be added to it right away
+// and it has a sign-in page to send them to
+func AddDefaultApplication(organization *Organization, lang string) error {
+	count, err := GetOrganizationApplicationCount("admin", organization.Name, "", "")
+	if err != nil || count > 0 {
+		return err
+	}
+
+	name := fmt.Sprintf("app-%s", organization.Name)
+	existing, err := getApplication("admin", name)
+	if err != nil {
+		return err
+	}
+	if existing != nil {
+		name = fmt.Sprintf("app-%s-%s", organization.Name, util.GetRandomName())
+	}
+
+	displayName := organization.DisplayName
+	if displayName == "" {
+		displayName = organization.Name
+	}
+	logo := organization.Logo
+	if logo == "" {
+		logo = fmt.Sprintf("%s/img/casdoor-logo_1185x256.png", conf.GetConfigString("staticBaseUrl"))
+	}
+
+	application := &Application{
+		Owner:          "admin",
+		Name:           name,
+		CreatedTime:    util.GetCurrentTime(),
+		DisplayName:    displayName,
+		Category:       "Default",
+		Type:           "All",
+		Logo:           logo,
+		Organization:   organization.Name,
+		Cert:           "cert-built-in",
+		EnablePassword: true,
+		EnableSignUp:   true,
+		Scopes:         []*ScopeItem{},
+		Providers: []*ProviderItem{
+			{Name: "provider_captcha_default", CanSignUp: false, CanSignIn: false, CanUnlink: false, Prompted: false, SignupGroup: "", Rule: ""},
+		},
+		SigninMethods: []*SigninMethod{
+			{Name: "Password", DisplayName: "Password", Rule: "All"},
+			{Name: "Verification code", DisplayName: "Verification code", Rule: "All"},
+			{Name: "WebAuthn", DisplayName: "WebAuthn", Rule: "None"},
+			{Name: "Face ID", DisplayName: "Face ID", Rule: "None"},
+		},
+		GrantTypes:           []string{"authorization_code", "password", "client_credentials", "token", "id_token", "refresh_token"},
+		Tags:                 []string{},
+		RedirectUris:         []string{"http://localhost:9000/callback"},
+		TokenFields:          []string{},
+		ExpireInHours:        24 * 7,
+		RefreshExpireInHours: 24 * 7,
+		CookieExpireInHours:  24 * 30,
+		FormOffset:           2,
+	}
+	_, err = AddApplication(application, lang)
+	if err != nil {
+		return err
+	}
+
+	if organization.DefaultApplication == "" {
+		organization.DefaultApplication = name
+		_, err = ormer.Engine.ID(core.PK{organization.Owner, organization.Name}).Cols("default_application").Update(organization)
+	}
+	return err
 }
 
 func deleteOrganization(organization *Organization) (bool, error) {
@@ -690,17 +867,49 @@ func replaceIdOwnerInId(id string, oldOwner string, newOwner string, changed boo
 	return id, changed
 }
 
+func IsSigninPending(user *User) (bool, error) {
+	if user.NeedUpdatePassword {
+		return true, nil
+	}
+
+	organization, err := GetOrganizationByUser(user)
+	if err != nil {
+		return false, err
+	}
+	return IsNeedPromptMfa(organization, user), nil
+}
+
+// GetUserMfaItems returns the user's own MFA items, or the organization's when the user has none
+func GetUserMfaItems(org *Organization, user *User) []*MfaItem {
+	if user != nil && len(user.MfaItems) > 0 {
+		return user.MfaItems
+	}
+	if org != nil {
+		return org.MfaItems
+	}
+	return nil
+}
+
+// IsMfaTypeAllowed reports whether the user may set up the MFA type, an empty MFA items list allows all types
+func IsMfaTypeAllowed(org *Organization, user *User, mfaType string) bool {
+	mfaItems := GetUserMfaItems(org, user)
+	if len(mfaItems) == 0 {
+		return true
+	}
+	for _, item := range mfaItems {
+		if item != nil && item.Name == mfaType {
+			return true
+		}
+	}
+	return false
+}
+
 func IsNeedPromptMfa(org *Organization, user *User) bool {
 	if org == nil || user == nil {
 		return false
 	}
 
-	mfaItems := org.MfaItems
-
-	if len(user.MfaItems) > 0 {
-		mfaItems = user.MfaItems
-	}
-	for _, item := range mfaItems {
+	for _, item := range GetUserMfaItems(org, user) {
 		if item.Rule == "Required" {
 			if item.Name == EmailType && !user.MfaEmailEnabled {
 				return true
@@ -709,6 +918,12 @@ func IsNeedPromptMfa(org *Organization, user *User) bool {
 				return true
 			}
 			if item.Name == TotpType && user.TotpSecret == "" {
+				return true
+			}
+			if item.Name == RadiusType && !user.MfaRadiusEnabled {
+				return true
+			}
+			if item.Name == PushType && !user.MfaPushEnabled {
 				return true
 			}
 		}
@@ -740,23 +955,20 @@ func UpdateOrganizationBalance(owner string, name string, balance float64, curre
 	}
 	convertedBalance := ConvertCurrency(balance, currency, balanceCurrency)
 
-	var columns []string
-	var newBalance float64
-	if isOrgBalance {
-		newBalance = AddPrices(organization.OrgBalance, convertedBalance)
-		// Check organization balance credit limit
-		if newBalance < organization.BalanceCredit {
-			return fmt.Errorf(i18n.Translate(lang, "general:Insufficient balance: new organization balance %v would be below credit limit %v"), newBalance, organization.BalanceCredit)
-		}
-		organization.OrgBalance = newBalance
-		columns = []string{"org_balance"}
-	} else {
+	if !isOrgBalance {
 		// User balance is just a sum of all users' balances, no credit limit check here
 		// Individual user credit limits are checked in UpdateUserBalance
-		organization.UserBalance = AddPrices(organization.UserBalance, convertedBalance)
-		columns = []string{"user_balance"}
+		_, err = ormer.Engine.ID(core.PK{owner, name}).Incr("user_balance", convertedBalance).Update(&Organization{})
+		return err
 	}
 
-	_, err = ormer.Engine.ID(core.PK{owner, name}).Cols(columns...).Update(organization)
-	return err
+	affected, err := incrBalance(ormer.Engine.ID(core.PK{owner, name}), "org_balance", convertedBalance, organization.BalanceCredit, &Organization{})
+	if err != nil {
+		return err
+	}
+	if !affected {
+		newBalance := AddPrices(organization.OrgBalance, convertedBalance)
+		return fmt.Errorf(i18n.Translate(lang, "general:Insufficient balance: new organization balance %v would be below credit limit %v"), newBalance, organization.BalanceCredit)
+	}
+	return nil
 }

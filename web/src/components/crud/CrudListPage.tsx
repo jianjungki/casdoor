@@ -18,6 +18,8 @@ import * as Setting from "@/lib/setting";
 export interface CrudListPageProps<T extends Record<string, any>> {
   title: React.ReactNode;
   description?: React.ReactNode;
+  /** shown between the page header and the table, such as a summary of the rows */
+  header?: React.ReactNode;
   columns: ColumnDef<T>[];
   fetch: (query: TableQuery) => Promise<CasdoorListResponse<T>>;
   /** re-fetch when any of these change */
@@ -37,7 +39,7 @@ export interface CrudListPageProps<T extends Record<string, any>> {
   editDisabled?: (record: T) => string | boolean | undefined;
   addButtonLabel?: React.ReactNode;
   /** extra buttons next to Refresh/Add; a function form gets `refresh` to re-fetch the list */
-  toolbar?: React.ReactNode | ((ctx: {refresh: () => void}) => React.ReactNode);
+  toolbar?: React.ReactNode | ((ctx: {refresh: () => void; setQuery: (patch: Partial<TableQuery>) => void}) => React.ReactNode);
   rowKey?: (row: T, index: number) => string;
   initialQuery?: Partial<TableQuery>;
   /**
@@ -81,6 +83,7 @@ export interface CrudListPageProps<T extends Record<string, any>> {
 export function CrudListPage<T extends Record<string, any>>({
   title,
   description,
+  header,
   columns,
   fetch,
   deps = [],
@@ -115,7 +118,7 @@ export function CrudListPage<T extends Record<string, any>>({
   );
 
   // the selection is of rows, and a page change or a re-fetch replaces them
-  React.useEffect(() => setSelected(new Set()), [query.page, query.pageSize, query.searchText, query.searchedColumn]);
+  React.useEffect(() => setSelected(new Set()), [query.page, query.pageSize, query.searchText, query.searchedColumn, rows]);
 
   const handleAdd = async() => {
     if (!newRecord) {
@@ -214,9 +217,14 @@ export function CrudListPage<T extends Record<string, any>>({
   const deleteSelected = async() => {
     const records = (rows ?? []).filter((row, index) => selected.has(keyOf(row, index)) && !deleteDisabled?.(row));
     setDeletingMany(true);
-    await submitDeleteMany({records, remove: remove!, onDeleted: () => {
+    await submitDeleteMany({records, remove: remove!, onDeleted: (deleted) => {
       setSelected(new Set());
-      refresh();
+      // step back a page when every row of the page was removed
+      if (query.page > 1 && deleted > 0 && deleted >= (rows ?? []).length) {
+        setQuery({page: query.page - 1});
+      } else {
+        refresh();
+      }
     }});
     setDeletingMany(false);
   };
@@ -242,7 +250,7 @@ export function CrudListPage<T extends Record<string, any>>({
         description={description}
         actions={
           <>
-            {typeof toolbar === "function" ? toolbar({refresh}) : toolbar}
+            {typeof toolbar === "function" ? toolbar({refresh, setQuery}) : toolbar}
             <ColumnMenu columns={allColumns} visibility={visibility} />
             <Button variant="outline" size="iconSm" onClick={refresh} aria-label="Refresh" disabled={loading}>
               <RefreshCw className={loading ? "animate-spin" : undefined} />
@@ -256,6 +264,7 @@ export function CrudListPage<T extends Record<string, any>>({
           </>
         }
       />
+      {header}
       <DataTable
         columns={shownColumns}
         rows={rows}

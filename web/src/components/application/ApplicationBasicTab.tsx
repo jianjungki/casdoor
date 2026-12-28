@@ -11,6 +11,7 @@ import {TagsInput} from "@/components/common/TagsInput";
 import {FormRow} from "@/components/crud/FormRow";
 import type {ApplicationTabProps, MenuMode} from "@/components/application/types";
 import * as Setting from "@/lib/setting";
+import {ApplicationPortalFields} from "@/ee/components/application/ApplicationPortalFields";
 
 const APPLICATION_CATEGORIES = ["Default", "Agent"];
 const APPLICATION_TYPES = ["All", "OIDC", "OAuth", "SAML", "CAS"];
@@ -64,16 +65,16 @@ export function ApplicationBasicTab({
       {mode === "add" ? null : (
         <FormRow labelKey="general:Login page" block>
           <div className="flex flex-wrap gap-2">
-            <Button variant="outline" size="sm" onClick={() => Setting.copyToClipboard(`${window.location.origin}${signInUrl}`)}>
+            <Button variant="outline" size="sm" onClick={() => Setting.copyToClipboard(`${Setting.getOriginUrl()}${signInUrl}`)}>
               <Copy />
               {i18next.t("application:Copy signin page URL")}
             </Button>
-            <Button variant="outline" size="sm" onClick={() => Setting.copyToClipboard(`${window.location.origin}${signUpUrl}`)}>
+            <Button variant="outline" size="sm" onClick={() => Setting.copyToClipboard(`${Setting.getOriginUrl()}${signUpUrl}`)}>
               <Copy />
               {i18next.t("application:Copy signup page URL")}
             </Button>
             {Setting.hasPromptPage(application) ? (
-              <Button variant="outline" size="sm" onClick={() => Setting.copyToClipboard(`${window.location.origin}${promptUrl}`)}>
+              <Button variant="outline" size="sm" onClick={() => Setting.copyToClipboard(`${Setting.getOriginUrl()}${promptUrl}`)}>
                 <Copy />
                 {i18next.t("application:Copy prompt page URL")}
               </Button>
@@ -119,6 +120,17 @@ export function ApplicationBasicTab({
       <FormRow labelKey="general:Is shared">
         <Switch checked={!!application.isShared} onCheckedChange={(v) => updateField("isShared", v)} />
       </FormRow>
+      {/* a shared application already serves every organization */}
+      {application.isShared ? null : (
+        <>
+          <FormRow labelKey="application:External users">
+            <TagsInput value={application.externalUsers ?? []} onChange={(v) => updateField("externalUsers", v)} />
+          </FormRow>
+          <FormRow labelKey="application:External groups">
+            <TagsInput value={application.externalGroups ?? []} onChange={(v) => updateField("externalGroups", v)} />
+          </FormRow>
+        </>
+      )}
       <FormRow labelKey="general:Logo">
         <div className="space-y-2">
           <Input value={application.logo ?? ""} onChange={(e) => updateField("logo", e.target.value)} />
@@ -175,8 +187,19 @@ export function ApplicationBasicTab({
       <FormRow labelKey="organization:Tags">
         <TagsInput value={application.tags ?? []} onChange={(v) => updateField("tags", v)} />
       </FormRow>
+      <FormRow label={i18next.t("subscription:Group")} tooltip={i18next.t("application:Group - Tooltip")}>
+        <Input value={application.group ?? ""} onChange={(e) => updateField("group", e.target.value)} />
+      </FormRow>
+      <ApplicationPortalFields application={application} updateField={updateField} />
       <FormRow labelKey="application:Default tag">
-        <Input value={application.defaultTag ?? ""} onChange={(e) => updateField("defaultTag", e.target.value)} />
+        <SearchableSelect
+          value={application.defaultTag ?? ""}
+          onChange={(v) => updateField("defaultTag", v)}
+          options={[
+            {value: "", label: i18next.t("general:Default")},
+            ...(application.tags ?? []).map((tag: string) => ({value: tag, label: tag})),
+          ]}
+        />
       </FormRow>
       <FormRow labelKey="application:Order">
         <Input

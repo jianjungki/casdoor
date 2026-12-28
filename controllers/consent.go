@@ -17,8 +17,11 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 
+	"github.com/casdoor/casdoor/ee"
 	"github.com/casdoor/casdoor/object"
+	"github.com/casdoor/casdoor/util"
 )
 
 // RevokeConsent revokes a consent record
@@ -95,6 +98,31 @@ func (c *ApiController) RevokeConsent() {
 		c.ResponseError(err.Error())
 		return
 	}
+
+	// the tokens the application already holds carry the revoked scopes, so they stop working and
+	// the application has to ask again
+	_, applicationName, err := util.GetOwnerAndNameFromIdWithError(consent.Application)
+	if err != nil {
+		applicationName = consent.Application
+	}
+	_, err = object.ExpireTokenByUserAndApplication(userObj.Owner, userObj.Name, applicationName)
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+	application, err := object.GetApplication(util.GetId("admin", applicationName))
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+	if application != nil {
+		object.NotifyAgentConnectionRevoked(userObj, application)
+	}
+	err = ee.AddConsentLog(userObj, consent.Application, "revoke", consent.GrantedScopes, nil, util.GetClientIpFromRequest(c.Ctx.Request), c.Ctx.Request.UserAgent())
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
 	c.ResponseOk(success)
 }
 
@@ -133,6 +161,13 @@ func (c *ApiController) GrantConsent() {
 		return
 	}
 
+	// consent is asked by the authorization code and hybrid flows, both return a code
+	responseType, ok := object.ParseResponseType(request.ResponseType)
+	if !ok || !responseType.Code {
+		c.ResponseError(fmt.Sprintf(c.T("token:Grant_type: %s is not supported in this application"), request.ResponseType))
+		return
+	}
+
 	// Validate application by clientId
 	application, err := object.GetApplicationByClientId(request.ClientId)
 	if err != nil {
@@ -140,7 +175,7 @@ func (c *ApiController) GrantConsent() {
 		return
 	}
 	if application == nil {
-		c.ResponseError(c.T("general:Invalid client_id"))
+		c.ResponseError(c.T("token:Invalid client_id"))
 		return
 	}
 
@@ -161,45 +196,34 @@ func (c *ApiController) GrantConsent() {
 		return
 	}
 
-	appId := application.GetId()
-	found := false
-	// Insert new scope into existing applicationScopes
-	for i, record := range userObj.ApplicationScopes {
-		if record.Application == appId {
-			existing := make(map[string]bool)
-			for _, s := range userObj.ApplicationScopes[i].GrantedScopes {
-				existing[s] = true
-			}
-			for _, s := range request.Scopes {
-				if !existing[s] {
-					userObj.ApplicationScopes[i].GrantedScopes = append(userObj.ApplicationScopes[i].GrantedScopes, s)
-					existing[s] = true
-				}
-			}
-			found = true
-			break
-		}
+	if !c.checkSigninCompleted(userObj) || !c.checkApplicationSignin(application, userObj) || !c.checkUserOfApplication(userObj, application) || !c.checkRequiredContact(application, userObj) {
+		return
 	}
-	// create a new applicationScopes if not found
-	if !found {
-		uniqueScopes := []string{}
-		existing := make(map[string]bool)
-		for _, s := range request.Scopes {
-			if !existing[s] {
-				uniqueScopes = append(uniqueScopes, s)
-				existing[s] = true
-			}
-		}
-		userObj.ApplicationScopes = append(userObj.ApplicationScopes, object.ConsentRecord{
-			Application:   appId,
-			GrantedScopes: uniqueScopes,
-		})
+
+	grantedScopes, ok := object.GetConsentGrantedScopes(request.Scope, request.Scopes)
+	if !ok {
+		c.ResponseError(c.T("token:Invalid scope"))
+		return
 	}
+	if len(grantedScopes) == 0 {
+		c.ResponseError(c.T("general:Granted scopes cannot be empty"))
+		return
+	}
+
+	object.UpdateConsentRecord(userObj, application, request.Scope, grantedScopes)
 
 	_, err = object.UpdateUser(userObj.GetId(), userObj, []string{"application_scopes"}, false)
 	if err != nil {
 		c.ResponseError(err.Error())
 		return
+	}
+
+	if record := object.GetConsentRecordOfUser(userObj, application); record != nil {
+		err = ee.AddConsentLog(userObj, application.GetId(), "grant", record.GrantedScopes, record.DeniedScopes, util.GetClientIpFromRequest(c.Ctx.Request), c.Ctx.Request.UserAgent())
+		if err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
 	}
 
 	// Now get the OAuth code
@@ -216,6 +240,8 @@ func (c *ApiController) GrantConsent() {
 		request.Challenge,
 		request.Resource,
 		c.Ctx.Input.CruSession.SessionID(context.Background()),
+		c.getSessionAuthTime(),
+		c.getSessionAuthMethods(),
 		c.Ctx.Request.Host,
 		c.GetAcceptLanguage(),
 	)
@@ -224,5 +250,6 @@ func (c *ApiController) GrantConsent() {
 		return
 	}
 
-	c.ResponseOk(code.Code)
+	c.Data["json"] = codeToResponseWithTokens(code, responseType)
+	c.ServeJSON()
 }

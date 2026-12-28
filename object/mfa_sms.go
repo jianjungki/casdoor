@@ -31,12 +31,16 @@ func (mfa *SmsMfa) Initiate(userId string, issuer string) (*MfaProps, error) {
 	return &mfaProps, nil
 }
 
-func (mfa *SmsMfa) SetupVerify(passCode string) error {
+func (mfa *SmsMfa) SetupVerify(passCode string, lang string) error {
 	if !util.IsEmailValid(mfa.Secret) {
 		mfa.Secret, _ = util.GetE164Number(mfa.Secret, mfa.CountryCode)
 	}
 
-	result, err := CheckVerificationCode(mfa.Secret, passCode, "en")
+	if mfa.User == nil {
+		return errors.New("the user of the passcode is missing")
+	}
+
+	result, err := CheckVerificationCode(mfa.User.Owner, mfa.User, mfa.Secret, passCode, lang)
 	if err != nil {
 		return err
 	}
@@ -57,7 +61,8 @@ func (mfa *SmsMfa) Enable(user *User) error {
 
 	if mfa.MfaType == SmsType {
 		user.MfaPhoneEnabled = true
-		columns = append(columns, "mfa_phone_enabled", "phone", "country_code")
+		user.PhoneVerified = true
+		columns = append(columns, "mfa_phone_enabled", "phone", "phone_verified", "country_code")
 	} else if mfa.MfaType == EmailType {
 		user.MfaEmailEnabled = true
 		user.EmailVerified = true
@@ -72,12 +77,16 @@ func (mfa *SmsMfa) Enable(user *User) error {
 	return nil
 }
 
-func (mfa *SmsMfa) Verify(passCode string) error {
+func (mfa *SmsMfa) Verify(passCode string, lang string) error {
 	if !util.IsEmailValid(mfa.Secret) {
 		mfa.Secret, _ = util.GetE164Number(mfa.Secret, mfa.CountryCode)
 	}
 
-	result, err := CheckVerificationCode(mfa.Secret, passCode, "en")
+	if mfa.User == nil {
+		return errors.New("the user of the passcode is missing")
+	}
+
+	result, err := CheckVerificationCode(mfa.User.Owner, mfa.User, mfa.Secret, passCode, lang)
 	if err != nil {
 		return err
 	}
@@ -85,7 +94,7 @@ func (mfa *SmsMfa) Verify(passCode string) error {
 		return errors.New(result.Msg)
 	}
 
-	return nil
+	return DisableVerificationCode(mfa.User.Owner, mfa.User, mfa.Secret)
 }
 
 func NewSmsMfaUtil(config *MfaProps) *SmsMfa {

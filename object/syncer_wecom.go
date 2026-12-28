@@ -150,7 +150,7 @@ func (p *WecomSyncerProvider) getWecomApi(apiUrl string) ([]byte, error) {
 		return nil, err
 	}
 
-	client := newSyncerHttpClient()
+	client := p.Syncer.getHttpClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -177,7 +177,7 @@ func (p *WecomSyncerProvider) postWecomApi(apiUrl string, data map[string]interf
 
 	req.Header.Set("Content-Type", "application/json")
 
-	client := newSyncerHttpClient()
+	client := p.Syncer.getHttpClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

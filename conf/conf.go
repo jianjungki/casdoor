@@ -46,6 +46,10 @@ func GetConfigString(key string) string {
 		return value
 	}
 
+	if path, ok := os.LookupEnv(key + "_FILE"); ok {
+		return readConfigFile(key, path)
+	}
+
 	res, _ := web.AppConfig.String(key)
 	if res == "" {
 		if key == "staticBaseUrl" {
@@ -59,6 +63,15 @@ func GetConfigString(key string) string {
 	return res
 }
 
+func readConfigFile(key string, path string) string {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		panic(fmt.Errorf("failed to read %s_FILE: %w", key, err))
+	}
+
+	return strings.TrimRight(string(content), "\r\n")
+}
+
 func GetConfigBool(key string) bool {
 	value := GetConfigString(key)
 	if value == "true" {
@@ -66,6 +79,22 @@ func GetConfigBool(key string) bool {
 	} else {
 		return false
 	}
+}
+
+// GetListenAddress reads a server port config item, e.g. "1812" (all interfaces), "127.0.0.1:1812",
+// or "" / "0" / a negative number to disable the server, in which case it returns "".
+func GetListenAddress(key string) string {
+	value := strings.TrimSpace(GetConfigString(key))
+	if strings.Contains(value, ":") {
+		return value
+	}
+
+	port, err := strconv.Atoi(value)
+	if err != nil || port <= 0 {
+		return ""
+	}
+
+	return fmt.Sprintf("0.0.0.0:%d", port)
 }
 
 func GetConfigInt64(key string) (int64, error) {
@@ -106,6 +135,13 @@ func ReplaceDataSourceNameByDocker(dataSourceName string) string {
 	return dataSourceName
 }
 
+func GetAcceptLanguage(acceptLanguage string) string {
+	if len(acceptLanguage) > 2 {
+		acceptLanguage = acceptLanguage[0:2]
+	}
+	return GetLanguage(acceptLanguage)
+}
+
 func GetLanguage(language string) string {
 	if language == "" || language == "*" {
 		return "en"
@@ -122,10 +158,23 @@ func IsDemoMode() bool {
 	return strings.ToLower(GetConfigString("isDemoMode")) == "true"
 }
 
+func IsDemoDatabase() bool {
+	return GetConfigString("dbName") == "casdoor_demo"
+}
+
 func GetConfigBatchSize() int {
 	res, err := strconv.Atoi(GetConfigString("batchSize"))
 	if err != nil {
 		res = 100
 	}
 	return res
+}
+
+// GetBasePath returns the path prefix Casdoor is served under behind a reverse proxy, like "/casdoor", or "" at the root
+func GetBasePath() string {
+	res := strings.Trim(strings.TrimSpace(GetConfigString("basePath")), "/")
+	if res == "" {
+		return ""
+	}
+	return "/" + res
 }

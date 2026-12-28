@@ -28,10 +28,6 @@ const AccountContext = React.createContext<AccountContextValue>({
   reload: async() => undefined,
 });
 
-function getUrlWithoutQuery() {
-  return window.location.toString().replace(window.location.search, "");
-}
-
 // Casdoor supports signing in through query params (accessToken / username+password),
 // the same way the antd frontend did. The params are consumed once and then stripped
 // from the address bar so that they are not leaked through the history or a bookmark.
@@ -58,16 +54,12 @@ function consumeQueryCredentials(): string {
   }
 
   if (query !== "") {
-    const returnUrl = params.get("returnUrl");
-    let newUrl: string;
-    if (returnUrl) {
-      const newParams = new URLSearchParams();
-      newParams.set("returnUrl", returnUrl);
-      newUrl = window.location.pathname + "?" + newParams.toString();
-    } else {
-      newUrl = getUrlWithoutQuery();
+    // only the credentials go, the page's own params such as ?tour= stay
+    for (const key of ["access_token", "username", "password", "language"]) {
+      params.delete(key);
     }
-    window.history.replaceState({}, document.title, newUrl);
+    const rest = params.toString();
+    window.history.replaceState({}, document.title, window.location.pathname + (rest ? `?${rest}` : "") + window.location.hash);
   }
 
   return query;
@@ -85,6 +77,9 @@ export function AccountProvider({children}: {children: React.ReactNode}) {
       if (res.status === "ok") {
         const next = res.data;
         next.organization = res.data2;
+        // a delegated admin administers some groups and applications without being an admin of the organization
+        next.delegatedAdmin = res.data3?.delegatedAdmin ?? null;
+        next.pendingAccessReviews = res.data3?.pendingAccessReviews ?? 0;
         setAccountState(next);
         setAccessToken(res.data.accessToken ?? null);
         if (!localStorage.getItem("language") && next.language) {

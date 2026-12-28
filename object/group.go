@@ -51,6 +51,8 @@ type Group struct {
 	// GidNumber is the POSIX gid published by the built-in LDAP server, 0 when unassigned.
 	GidNumber  int               `xorm:"index" json:"gidNumber"`
 	Properties map[string]string `xorm:"mediumtext" json:"properties"`
+
+	RadiusReplyAttributes []*RadiusReplyAttribute `xorm:"mediumtext" json:"radiusReplyAttributes"`
 }
 
 type GroupNode struct{}
@@ -93,6 +95,21 @@ func GetPaginationGroups(owner string, offset, limit int, field, value, sortFiel
 		return nil, err
 	}
 
+	return groups, nil
+}
+
+func GetGroupCountWithFilter(owner string, cond builder.Cond) (int64, error) {
+	session := GetSession(owner, -1, -1, "", "", "", "")
+	return session.And(cond).Count(&Group{})
+}
+
+func GetPaginationGroupsWithFilter(owner string, offset, limit int, cond builder.Cond) ([]*Group, error) {
+	groups := []*Group{}
+	session := GetSession(owner, offset, limit, "", "", "", "")
+	err := session.And(cond).Find(&groups)
+	if err != nil {
+		return nil, err
+	}
 	return groups, nil
 }
 
@@ -191,13 +208,23 @@ func UpdateGroup(id string, group *Group, isGlobalAdmin bool, lang string) (bool
 		return false, err
 	}
 
+	err = checkRadiusReplyAttributes(group.RadiusReplyAttributes)
+	if err != nil {
+		return false, err
+	}
+
 	err = validateGroupAdminUsers(group)
 	if err != nil {
 		return false, err
 	}
 
 	if name != group.Name {
-		err := GroupChangeTrigger(owner, name, group.Name)
+		err = checkGroupExists(group)
+		if err != nil {
+			return false, err
+		}
+
+		err = GroupChangeTrigger(owner, name, group.Name)
 		if err != nil {
 			return false, err
 		}
@@ -213,6 +240,16 @@ func UpdateGroup(id string, group *Group, isGlobalAdmin bool, lang string) (bool
 
 func AddGroup(group *Group) (bool, error) {
 	err := checkGroupName(group.Name)
+	if err != nil {
+		return false, err
+	}
+
+	err = checkRadiusReplyAttributes(group.RadiusReplyAttributes)
+	if err != nil {
+		return false, err
+	}
+
+	err = checkGroupExists(group)
 	if err != nil {
 		return false, err
 	}
@@ -302,13 +339,24 @@ func DeleteGroup(group *Group) (bool, error) {
 		return false, errors.New("group has children group")
 	}
 
-	if count, err := GetGroupUserCount(group.GetId(), "", ""); err != nil {
+	if count, err := GetGroupUserCount(group.GetId(), "", "", ""); err != nil {
 		return false, err
 	} else if count > 0 {
 		return false, errors.New("group has users")
 	}
 
 	return deleteGroup(group)
+}
+
+func checkGroupExists(group *Group) error {
+	exist, err := ormer.Engine.Exist(&Group{Owner: group.Owner, Name: group.Name})
+	if err != nil {
+		return err
+	}
+	if exist {
+		return fmt.Errorf("the group \"%s\" already exists in organization \"%s\", please use another name", group.Name, group.Owner)
+	}
+	return nil
 }
 
 func checkGroupName(name string) error {
@@ -355,7 +403,7 @@ func ConvertToTreeData(groups []*Group, parentId string) []*Group {
 	return treeData
 }
 
-func GetGroupUserCount(groupId string, field, value string) (int64, error) {
+func GetGroupUserCount(groupId string, field, value string, status string) (int64, error) {
 	owner, _, err := util.GetOwnerAndNameFromIdWithError(groupId)
 	if err != nil {
 		return 0, err
@@ -365,20 +413,24 @@ func GetGroupUserCount(groupId string, field, value string) (int64, error) {
 		return 0, err
 	}
 
-	if field == "" && value == "" {
+	if field == "" && value == "" && status == "" {
 		return int64(len(names)), nil
 	} else {
 		tableNamePrefix := conf.GetConfigString("tableNamePrefix")
-		session := ormer.Engine.Table(tableNamePrefix+"user").
+		prefixedUserTable := tableNamePrefix + "user"
+		session := ormer.Engine.Table(prefixedUserTable).
 			Where("owner = ?", owner).In("name", names)
-		if util.FilterField(field) {
-			session = session.And(fmt.Sprintf("user.%s like ?", util.CamelToSnakeCase(field)), "%"+value+"%")
+		if field != "" && value != "" && util.FilterField(field) {
+			session = session.And(fmt.Sprintf("%s.%s like ?", prefixedUserTable, util.CamelToSnakeCase(field)), "%"+value+"%")
+		}
+		if cond := GetUserStatusCond(status, ""); cond != nil {
+			session = session.And(cond)
 		}
 		return session.Count()
 	}
 }
 
-func GetPaginationGroupUsers(groupId string, offset, limit int, field, value, sortField, sortOrder string) ([]*User, error) {
+func GetPaginationGroupUsers(groupId string, offset, limit int, field, value, sortField, sortOrder string, status string) ([]*User, error) {
 	users := []*User{}
 	owner, _, err := util.GetOwnerAndNameFromIdWithError(groupId)
 	if err != nil {
@@ -404,6 +456,10 @@ func GetPaginationGroupUsers(groupId string, offset, limit int, field, value, so
 
 	if sortField == "" || sortOrder == "" || !util.FilterField(sortField) {
 		sortField = "created_time"
+	}
+
+	if cond := GetUserStatusCond(status, ""); cond != nil {
+		session = session.And(cond)
 	}
 
 	orderQuery := fmt.Sprintf("%s.%s", prefixedUserTable, util.CamelToSnakeCase(sortField))

@@ -17,6 +17,7 @@ package object
 import (
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/casdoor/casdoor/i18n"
 	"github.com/casdoor/casdoor/util"
@@ -40,8 +41,15 @@ type Syncer struct {
 
 	Organization string `xorm:"varchar(100)" json:"organization"`
 	Type         string `xorm:"varchar(100)" json:"type"`
+	// the installed action of kind "syncer" a syncer of type Plugin runs, such as the Authing import
+	Plugin string `xorm:"varchar(100)" json:"plugin"`
+	// more settings of a syncer of type Plugin as the plugin documents them, usually JSON, such as a private key
+	Metadata     string `xorm:"mediumtext" json:"metadata"`
 	DatabaseType string `xorm:"varchar(100)" json:"databaseType"`
 	SslMode      string `xorm:"varchar(100)" json:"sslMode"`
+	SslRootCert  string `xorm:"mediumtext" json:"sslRootCert"`
+	SslCert      string `xorm:"mediumtext" json:"sslCert"`
+	SslKey       string `xorm:"mediumtext" json:"sslKey"`
 	SshType      string `xorm:"varchar(100)" json:"sshType"`
 
 	Host             string         `xorm:"varchar(100)" json:"host"`
@@ -52,6 +60,7 @@ type Syncer struct {
 	SshPort          int            `json:"sshPort"`
 	SshUser          string         `xorm:"varchar(100)" json:"sshUser"`
 	SshPassword      string         `xorm:"varchar(150)" json:"sshPassword"`
+	SshHostKey       string         `xorm:"varchar(1000)" json:"sshHostKey"`
 	Cert             string         `xorm:"varchar(100)" json:"cert"`
 	Database         string         `xorm:"varchar(100)" json:"database"`
 	Table            string         `xorm:"varchar(100)" json:"table"`
@@ -63,6 +72,15 @@ type Syncer struct {
 	LastSync         string         `xorm:"varchar(100)" json:"lastSync"`
 	IsReadOnly       bool           `json:"isReadOnly"`
 	IsEnabled        bool           `json:"isEnabled"`
+
+	// OrphanUserPolicy controls what happens to a local Casdoor user that no
+	// longer exists in the upstream source (e.g. an employee who left). It only
+	// takes effect when the syncer is read-only (upstream is the source of
+	// truth); for two-way syncers a local-only user is instead pushed upstream.
+	//   "" / "off"     -> do nothing (legacy behavior; leavers stay forever)
+	//   "disable"      -> set IsForbidden=true (soft disable, keep the record)
+	//   "delete"       -> hard delete the user (irreversible)
+	OrphanUserPolicy string `xorm:"varchar(100)" json:"orphanUserPolicy"`
 
 	Ormer     *Ormer      `xorm:"-" json:"-"`
 	SshClient *ssh.Client `xorm:"-" json:"-"`
@@ -155,6 +173,9 @@ func GetMaskedSyncer(syncer *Syncer, errs ...error) (*Syncer, error) {
 	if syncer.Password != "" {
 		syncer.Password = "***"
 	}
+	if syncer.SslKey != "" {
+		syncer.SslKey = "***"
+	}
 	return syncer, nil
 }
 
@@ -195,12 +216,22 @@ func UpdateSyncer(id string, syncer *Syncer, isGlobalAdmin bool, lang string) (b
 	if syncer.Password == "***" {
 		syncer.Password = s.Password
 	}
+	if syncer.SslKey == "***" {
+		syncer.SslKey = s.SslKey
+	}
+	if (syncer.SshHost != s.SshHost || syncer.SshPort != s.SshPort) && syncer.SshHostKey == s.SshHostKey {
+		syncer.SshHostKey = ""
+	}
 	affected, err := session.Update(syncer)
 	if err != nil {
 		return false, err
 	}
 
 	if affected == 1 {
+		if id != syncer.GetId() {
+			NotifyCluster("syncer", id)
+		}
+		NotifyCluster("syncer", syncer.GetId())
 		err = addSyncerJob(syncer)
 		if err != nil {
 			return false, err
@@ -208,6 +239,11 @@ func UpdateSyncer(id string, syncer *Syncer, isGlobalAdmin bool, lang string) (b
 	}
 
 	return affected != 0, nil
+}
+
+func updateSyncerSshHostKey(syncer *Syncer) error {
+	_, err := ormer.Engine.ID(core.PK{syncer.Owner, syncer.Name}).Cols("ssh_host_key").Update(syncer)
+	return err
 }
 
 func updateSyncerErrorText(syncer *Syncer, line string) (bool, error) {
@@ -234,6 +270,14 @@ func updateSyncerErrorText(syncer *Syncer, line string) (bool, error) {
 	return affected != 0, nil
 }
 
+func recordSyncerError(syncer *Syncer, err error) {
+	line := fmt.Sprintf("[%s] %s\n", util.GetCurrentTime(), err.Error())
+	_, err2 := updateSyncerErrorText(syncer, line)
+	if err2 != nil {
+		fmt.Printf("recordSyncerError() error: %s\n", err2.Error())
+	}
+}
+
 // updateSyncerLastSync records the last successful sync time on the syncer so
 // operators can detect a syncer that silently stopped syncing by querying
 // stale "last_sync" values.
@@ -244,14 +288,6 @@ func updateSyncerLastSync(syncer *Syncer) error {
 	return err
 }
 
-func recordSyncerError(syncer *Syncer, err error) {
-	line := fmt.Sprintf("[%s] %s\n", util.GetCurrentTime(), err.Error())
-	_, err2 := updateSyncerErrorText(syncer, line)
-	if err2 != nil {
-		fmt.Printf("recordSyncerError() error: %s\n", err2.Error())
-	}
-}
-
 func AddSyncer(syncer *Syncer) (bool, error) {
 	affected, err := ormer.Engine.Insert(syncer)
 	if err != nil {
@@ -259,6 +295,7 @@ func AddSyncer(syncer *Syncer) (bool, error) {
 	}
 
 	if affected == 1 {
+		NotifyCluster("syncer", syncer.GetId())
 		err = addSyncerJob(syncer)
 		if err != nil {
 			return false, err
@@ -276,6 +313,7 @@ func DeleteSyncer(syncer *Syncer) (bool, error) {
 
 	if affected == 1 {
 		deleteSyncerJob(syncer)
+		NotifyCluster("syncer", syncer.GetId())
 	}
 
 	return affected != 0, nil
@@ -293,7 +331,7 @@ func (syncer *Syncer) getTableColumnsTypeMap() map[string]string {
 	return m
 }
 
-func (syncer *Syncer) getTable() string {
+func (syncer *Syncer) GetTable() string {
 	if syncer.DatabaseType == "mssql" {
 		return fmt.Sprintf("[%s]", syncer.Table)
 	} else {
@@ -301,7 +339,7 @@ func (syncer *Syncer) getTable() string {
 	}
 }
 
-func (syncer *Syncer) getKeyColumn() *TableColumn {
+func (syncer *Syncer) GetKeyColumn() *TableColumn {
 	var column *TableColumn
 	for _, tableColumn := range syncer.TableColumns {
 		if tableColumn.IsKey {
@@ -325,18 +363,30 @@ func (syncer *Syncer) getKeyColumn() *TableColumn {
 }
 
 func (syncer *Syncer) getLocalPrimaryKey() string {
-	column := syncer.getKeyColumn()
+	column := syncer.GetKeyColumn()
 	return util.CamelToSnakeCase(column.CasdoorName)
 }
 
-func (syncer *Syncer) getTargetTablePrimaryKey() string {
-	column := syncer.getKeyColumn()
+func (syncer *Syncer) GetTargetTablePrimaryKey() string {
+	column := syncer.GetKeyColumn()
 	return column.Name
 }
 
+var errSyncerRunning = errors.New("the syncer is already running")
+
+var syncerLocks sync.Map
+
 func RunSyncer(syncer *Syncer) error {
+	value, _ := syncerLocks.LoadOrStore(syncer.GetId(), &sync.Mutex{})
+	lock := value.(*sync.Mutex)
+	if !lock.TryLock() {
+		return errSyncerRunning
+	}
+	defer lock.Unlock()
+
 	err := syncer.initAdapter()
 	if err != nil {
+		_ = syncer.Close()
 		return err
 	}
 
@@ -344,6 +394,7 @@ func RunSyncer(syncer *Syncer) error {
 	err = syncer.syncGroups()
 	if err != nil {
 		// Log error but don't fail the entire sync
+		recordSyncerError(syncer, err)
 		fmt.Printf("Warning: syncGroups() error: %s\n", err.Error())
 	}
 
@@ -353,16 +404,7 @@ func RunSyncer(syncer *Syncer) error {
 // RunSyncerAsync queues a manual sync and returns immediately so the HTTP
 // request is not held open while communicating with the upstream system.
 func RunSyncerAsync(syncer *Syncer) {
-	runSyncerAsync(syncer, "manual", func() error {
-		if err := syncer.initAdapter(); err != nil {
-			return err
-		}
-		// Match RunSyncer: refresh groups before users so memberships reference existing rows.
-		if err := syncer.syncGroups(); err != nil {
-			fmt.Printf("Warning: syncGroups() error: %s\n", err.Error())
-		}
-		return syncer.syncUsers()
-	})
+	runSyncerAsync(syncer, "manual")
 }
 
 func TestSyncer(syncer Syncer) error {
@@ -374,6 +416,9 @@ func TestSyncer(syncer Syncer) error {
 	// the syncer may not be created yet when the connection is tested from the syncer add page
 	if syncer.Password == "***" && oldSyncer != nil {
 		syncer.Password = oldSyncer.Password
+	}
+	if syncer.SslKey == "***" && oldSyncer != nil {
+		syncer.SslKey = oldSyncer.SslKey
 	}
 
 	provider := GetSyncerProvider(&syncer)

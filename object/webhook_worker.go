@@ -17,11 +17,13 @@ package object
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
 	"github.com/beego/beego/v2/core/logs"
 	"github.com/casdoor/casdoor/util"
+	"github.com/xorm-io/core"
 )
 
 var (
@@ -30,7 +32,15 @@ var (
 	webhookWorkerStop      chan struct{}
 	webhookPollingInterval = 30 * time.Second // Configurable polling interval
 	webhookBatchSize       = 100              // Configurable batch size for processing events
+	webhookMaxConcurrency  = 10               // webhooks delivered to at the same time, each one gets its events one by one
+
+	webhookDeliveringMu sync.Mutex
+	webhookDelivering   = map[string]bool{}
 )
+
+func init() {
+	RegisterClusterEvent("webhook", func(id string) { StartWebhookDeliveryWorker() })
+}
 
 // StartWebhookDeliveryWorker starts the background worker for webhook delivery
 func StartWebhookDeliveryWorker() {
@@ -97,27 +107,74 @@ func StopWebhookDeliveryWorker() {
 	webhookWorkerRunning = false
 }
 
-// processWebhookEvents processes pending webhook events
+// processWebhookEvents processes pending webhook events, a slow or dead endpoint only delays its own events:
+// each webhook is delivered to by its own goroutine, and the webhooks still being delivered to are skipped
 func processWebhookEvents() {
-	events, err := GetPendingWebhookEvents(webhookBatchSize)
+	if !ShouldRunScheduledJob() {
+		return
+	}
+
+	webhookDeliveringMu.Lock()
+	deliveringWebhooks := []string{}
+	for webhook := range webhookDelivering {
+		deliveringWebhooks = append(deliveringWebhooks, webhook)
+	}
+	webhookDeliveringMu.Unlock()
+
+	if len(deliveringWebhooks) >= webhookMaxConcurrency {
+		return
+	}
+
+	events, err := GetPendingWebhookEvents(webhookBatchSize, deliveringWebhooks)
 	if err != nil {
 		logs.Error(fmt.Sprintf("failed to get pending webhook events: %v", err))
 		return
 	}
 
+	webhooks := []string{}
+	webhookEvents := map[string][]*WebhookEvent{}
 	for _, event := range events {
-		deliverWebhookEvent(event)
+		if _, ok := webhookEvents[event.Webhook]; !ok {
+			webhooks = append(webhooks, event.Webhook)
+		}
+		webhookEvents[event.Webhook] = append(webhookEvents[event.Webhook], event)
+	}
+
+	for _, webhook := range webhooks {
+		webhookDeliveringMu.Lock()
+		if webhookDelivering[webhook] || len(webhookDelivering) >= webhookMaxConcurrency {
+			webhookDeliveringMu.Unlock()
+			continue
+		}
+		webhookDelivering[webhook] = true
+		webhookDeliveringMu.Unlock()
+
+		queue := webhookEvents[webhook]
+		util.SafeGoroutine(func() {
+			defer func() {
+				webhookDeliveringMu.Lock()
+				delete(webhookDelivering, webhook)
+				webhookDeliveringMu.Unlock()
+			}()
+
+			// in order, and the rest waits for the next poll once the endpoint is unavailable
+			for _, event := range queue {
+				if !deliverWebhookEvent(event) {
+					break
+				}
+			}
+		})
 	}
 }
 
-// deliverWebhookEvent attempts to deliver a single webhook event
-func deliverWebhookEvent(event *WebhookEvent) {
+// deliverWebhookEvent attempts to deliver a single webhook event, it returns false if the endpoint is unavailable
+func deliverWebhookEvent(event *WebhookEvent) bool {
 	// Get the webhook configuration
 	webhook, err := GetWebhook(event.Webhook)
 	if err != nil {
 		logs.Error(fmt.Sprintf("failed to get webhook %s: %v", event.Webhook, err))
 		UpdateWebhookEventState(event, WebhookEventStatusFailed, 0, "", fmt.Errorf("get webhook: %w", err))
-		return
+		return false
 	}
 
 	if webhook == nil {
@@ -125,13 +182,13 @@ func deliverWebhookEvent(event *WebhookEvent) {
 		event.State = WebhookEventStatusFailed
 		event.LastError = "Webhook not found"
 		UpdateWebhookEventState(event, WebhookEventStatusFailed, 0, "", fmt.Errorf("webhook not found"))
-		return
+		return true
 	}
 
 	if !webhook.IsEnabled {
 		// Disabled webhooks should finalize the event to avoid hot-looping forever.
 		UpdateWebhookEventState(event, WebhookEventStatusFailed, 0, "", fmt.Errorf("webhook is disabled"))
-		return
+		return true
 	}
 
 	// Parse the record from payload
@@ -141,7 +198,7 @@ func deliverWebhookEvent(event *WebhookEvent) {
 		event.State = WebhookEventStatusFailed
 		event.LastError = fmt.Sprintf("Invalid payload: %v", err)
 		UpdateWebhookEventState(event, WebhookEventStatusFailed, 0, "", err)
-		return
+		return true
 	}
 
 	// Parse extended user if present
@@ -159,7 +216,13 @@ func deliverWebhookEvent(event *WebhookEvent) {
 	event.AttemptCount++
 
 	// Attempt to send the webhook
-	statusCode, respBody, err := sendWebhook(webhook, &record, extendedUser)
+	var statusCode int
+	var respBody string
+	if webhook.isProviderType() {
+		statusCode, respBody, err = sendProviderWebhook(webhook, &record, extendedUser)
+	} else {
+		statusCode, respBody, err = sendWebhook(webhook, &record, extendedUser)
+	}
 
 	// Add webhook record for backward compatibility (only if non-200 status)
 	if statusCode != 200 {
@@ -184,6 +247,7 @@ func deliverWebhookEvent(event *WebhookEvent) {
 		if event.AttemptCount >= maxRetries {
 			// Max retries reached, mark as permanently failed
 			UpdateWebhookEventState(event, WebhookEventStatusFailed, statusCode, respBody, err)
+			disableFailingWebhook(webhook, &record)
 		} else {
 			// Schedule retry
 			retryInterval := webhook.RetryInterval
@@ -198,6 +262,8 @@ func deliverWebhookEvent(event *WebhookEvent) {
 			UpdateWebhookEventState(event, WebhookEventStatusRetrying, statusCode, respBody, err)
 		}
 	}
+
+	return err == nil && statusCode < 500 && statusCode != http.StatusTooManyRequests
 }
 
 // calculateNextRetryTime calculates the next retry time based on attempt count and backoff strategy
@@ -254,4 +320,44 @@ func ReplayWebhookEvent(eventId string) error {
 	deliverWebhookEvent(event)
 
 	return nil
+}
+
+const (
+	webhookDisableFailedEvents = 100
+	webhookDisableFailedHours  = 24
+)
+
+// disableFailingWebhook turns off a webhook whose last 100 events have all failed for more than a day,
+// so that an endpoint that is gone is not called forever, and leaves a record that tells why
+func disableFailingWebhook(webhook *Webhook, record *Record) {
+	events := []*WebhookEvent{}
+	err := ormer.Engine.Cols("state", "created_time").Where("webhook = ?", webhook.GetId()).
+		In("state", WebhookEventStatusSuccess, WebhookEventStatusFailed).
+		Desc("created_time").Limit(webhookDisableFailedEvents).Find(&events)
+	if err != nil || len(events) < webhookDisableFailedEvents {
+		return
+	}
+
+	for _, event := range events {
+		if event.State != WebhookEventStatusFailed {
+			return
+		}
+	}
+
+	oldestTime, err := time.Parse(time.RFC3339, events[len(events)-1].CreatedTime)
+	if err != nil || time.Since(oldestTime) < webhookDisableFailedHours*time.Hour {
+		return
+	}
+
+	webhook.IsEnabled = false
+	_, err = ormer.Engine.ID(core.PK{webhook.Owner, webhook.Name}).Cols("is_enabled").Update(webhook)
+	if err != nil {
+		logs.Error(fmt.Sprintf("failed to disable webhook %s: %v", webhook.GetId(), err))
+		return
+	}
+
+	err = addWebhookRecord(webhook, record, 0, "", fmt.Errorf("the webhook has been disabled because its last %d events have all failed for more than %d hours, enable it again after fixing its URL", webhookDisableFailedEvents, webhookDisableFailedHours))
+	if err != nil {
+		logs.Error(fmt.Sprintf("failed to record disabling webhook %s: %v", webhook.GetId(), err))
+	}
 }

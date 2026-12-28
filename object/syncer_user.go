@@ -79,10 +79,25 @@ func (syncer *Syncer) getCasdoorColumns() []string {
 	for _, tableColumn := range syncer.TableColumns {
 		if tableColumn.CasdoorName != "Id" {
 			v := util.CamelToSnakeCase(tableColumn.CasdoorName)
+			// CasdoorName is org-admin controlled and these values become column names in
+			// an UPDATE SET clause, so drop anything that is not a plain SQL identifier.
+			if !util.FilterSQLIdentifier(v) {
+				continue
+			}
 			res = append(res, v)
 		}
 	}
 	return res
+}
+
+// managesForbidden reports whether the syncer reads the account status from the upstream directory into IsForbidden
+func (syncer *Syncer) managesForbidden() bool {
+	switch syncer.Type {
+	case "WeCom", "DingTalk", "Lark", "Okta", "SCIM", "Azure AD", "Google Workspace", "Active Directory", "AWS IAM", "Keycloak":
+		return true
+	default:
+		return false
+	}
 }
 
 func (syncer *Syncer) updateUser(user *OriginalUser) (bool, error) {
@@ -93,6 +108,13 @@ func (syncer *Syncer) updateUser(user *OriginalUser) (bool, error) {
 func (syncer *Syncer) updateUserForOriginalFields(user *User, key string) (bool, error) {
 	var err error
 	oldUser := User{}
+
+	// key is the snake_cased CasdoorName of the syncer's key column, which an org admin
+	// controls, and it is concatenated into the WHERE clause below, so reject any value
+	// that is not a plain SQL identifier to keep it from injecting SQL into Casdoor's DB.
+	if !util.FilterSQLIdentifier(key) {
+		return false, fmt.Errorf("object.updateUserForOriginalFields() error: invalid key field: %s", key)
+	}
 
 	existed, err := ormer.Engine.Where(key+" = ? and owner = ?", syncer.getUserValue(user, key), user.Owner).Get(&oldUser)
 	if err != nil {
@@ -136,15 +158,44 @@ func (syncer *Syncer) updateUserForOriginalFields(user *User, key string) (bool,
 		columns = append(columns, "lark")
 	}
 
+	if syncer.managesForbidden() && !util.InSlice(columns, "is_forbidden") {
+		columns = append(columns, "is_forbidden")
+	}
+
 	if syncerPopulatesGroupsFromUpstream(syncer.Type) {
 		columns = append(columns, "groups")
 	}
 	slices.Sort(columns)
 	columns = slices.Compact(columns)
 
+	// syncUserGroups() updates the groups of these syncers, keeping the groups assigned in Casdoor
+	if syncer.syncsUserGroups() {
+		columns = util.DeleteVal(columns, "groups")
+	}
+
 	affected, err := ormer.Engine.Where(key+" = ? and owner = ?", syncer.getUserValue(&oldUser, key), oldUser.Owner).Cols(columns...).Update(user)
 	if err != nil {
 		return false, err
+	}
+
+	if affected != 0 {
+		if util.InSlice(columns, "groups") {
+			_, err = userEnforcer.UpdateGroupsForUser(user.GetId(), user.Groups)
+			if err != nil {
+				return true, err
+			}
+		}
+
+		triggerUserForbiddenWebhook(&oldUser, user, columns)
+		triggerUserDeletedWebhook(&oldUser, user, columns)
+
+		// A user disabled in the upstream directory is forced offline like one forbidden by an admin
+		if isUserAccessRevoked(&oldUser, user, columns) {
+			err = TerminateUserAccess(&oldUser)
+			if err != nil {
+				return true, err
+			}
+		}
 	}
 
 	return affected != 0, nil
@@ -152,7 +203,7 @@ func (syncer *Syncer) updateUserForOriginalFields(user *User, key string) (bool,
 
 func (syncer *Syncer) calculateHash(user *OriginalUser) string {
 	values := []string{}
-	m := syncer.getMapFromOriginalUser(user)
+	m := syncer.GetMapFromOriginalUser(user)
 	groupsFromUpstream := syncerPopulatesGroupsFromUpstream(syncer.Type)
 	for _, tableColumn := range syncer.TableColumns {
 		if tableColumn.IsHashed {
@@ -162,6 +213,9 @@ func (syncer *Syncer) calculateHash(user *OriginalUser) string {
 			}
 			values = append(values, m[tableColumn.Name])
 		}
+	}
+	if syncer.managesForbidden() {
+		values = append(values, m["IsForbidden"])
 	}
 
 	if groupsFromUpstream {
@@ -219,7 +273,7 @@ func RunSyncUsersJob() {
 	// silently stop syncing.
 	syncers, err := GetSyncers("")
 	if err != nil {
-		fmt.Printf("RunSyncUsersJob: failed to list syncers: %v\n", err)
+		fmt.Printf("RunSyncUsersJob() error: %s\n", err.Error())
 		return
 	}
 
@@ -233,7 +287,12 @@ func RunSyncUsersJob() {
 					fmt.Printf("RunSyncUsersJob: panic while scheduling syncer %s/%s: %v\n", s.Owner, s.Name, r)
 				}
 			}()
-			if err := addSyncerJob(s); err != nil {
+			if ShouldRunScheduledJob() {
+				err = addSyncerJob(s)
+			} else {
+				err = scheduleSyncerJob(s)
+			}
+			if err != nil {
 				fmt.Printf("RunSyncUsersJob: failed to start syncer %s/%s: %v\n", s.Owner, s.Name, err)
 			}
 		}(syncer)

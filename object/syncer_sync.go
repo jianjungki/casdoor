@@ -16,7 +16,12 @@ package object
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 	"time"
+
+	"github.com/casdoor/casdoor/util"
+	"github.com/xorm-io/core"
 )
 
 func (syncer *Syncer) syncUsers() (err error) {
@@ -97,6 +102,7 @@ func (syncer *Syncer) syncUsers() (err error) {
 
 		if _, ok := myUsers[primary]; !ok {
 			newUser := syncer.createUserFromOriginalUser(oUser, affiliationMap)
+			newUser.Hash = syncer.calculateHash(oUser)
 			fmt.Printf("New user: %v\n", newUser)
 			newUsers = append(newUsers, newUser)
 		} else {
@@ -116,7 +122,7 @@ func (syncer *Syncer) syncUsers() (err error) {
 				}
 			} else {
 				if user.PreHash == oHash {
-					if !syncer.IsReadOnly {
+					if syncer.writesUsersBack() {
 						updatedOUser := syncer.createOriginalUserFromUser(user)
 
 						fmt.Printf("Update from user to oUser: %v\n", updatedOUser)
@@ -166,7 +172,7 @@ func (syncer *Syncer) syncUsers() (err error) {
 	}
 
 	if len(newUsers) != 0 {
-		_, err = AddUsersInBatch(newUsers)
+		_, err = addUsersInBatch(newUsers, true)
 		if err != nil {
 			return err
 		}
@@ -177,7 +183,14 @@ func (syncer *Syncer) syncUsers() (err error) {
 		}
 	}
 
-	if !syncer.IsReadOnly {
+	if syncer.syncsUserGroups() {
+		err = syncer.syncUserGroups(users, oUsers, key)
+		if err != nil {
+			return err
+		}
+	}
+
+	if syncer.writesUsersBack() {
 		for _, user := range users {
 			primary := syncer.getUserValue(user, key)
 			if _, ok := myOUsers[primary]; !ok {
@@ -190,15 +203,150 @@ func (syncer *Syncer) syncUsers() (err error) {
 				}
 			}
 		}
+	} else if len(oUsers) != 0 {
+		policy := strings.ToLower(strings.TrimSpace(syncer.OrphanUserPolicy))
+		switch policy {
+		case "delete":
+			err = syncer.deleteRemovedUsers(users, myOUsers, key)
+		case "disable":
+			err = syncer.forbidRemovedUsersWithFilter(users, myOUsers, key, false)
+		default:
+			err = syncer.forbidRemovedUsers(users, myOUsers, key)
+		}
+		if err != nil {
+			return err
+		}
 	}
 
 	return nil
 }
 
-func (syncer *Syncer) syncUsersNoError() {
-	err := syncer.syncUsers()
-	if err != nil {
-		recordSyncerError(syncer, err)
-		fmt.Printf("syncUsersNoError() error: %s\n", err.Error())
+// forbidRemovedUsers forbids the users created by this syncer that no longer exist upstream
+func (syncer *Syncer) forbidRemovedUsers(users []*User, myOUsers map[string]*User, key string) error {
+	return syncer.forbidRemovedUsersWithFilter(users, myOUsers, key, true)
+}
+
+func (syncer *Syncer) forbidRemovedUsersWithFilter(users []*User, myOUsers map[string]*User, key string, onlySyncerCreated bool) error {
+	registerSource := fmt.Sprintf("%s/%s", syncer.Organization, syncer.Name)
+	for _, user := range users {
+		if user.IsForbidden || user.IsAdmin {
+			continue
+		}
+		if onlySyncerCreated && (user.RegisterType != "Add Users" || user.RegisterSource != registerSource) {
+			continue
+		}
+
+		if _, ok := myOUsers[syncer.getUserValue(user, key)]; ok {
+			continue
+		}
+
+		fmt.Printf("Forbid user removed from oUsers: %s\n", user.GetId())
+		user.IsForbidden = true
+		user.Hash = ""
+		user.PreHash = ""
+		_, err := ormer.Engine.ID(core.PK{user.Owner, user.Name}).Cols("is_forbidden", "hash", "pre_hash").Update(user)
+		if err != nil {
+			return err
+		}
+
+		TriggerWebhookForUser("forbid-user", user)
+
+		err = TerminateUserAccess(user)
+		if err != nil {
+			return err
+		}
 	}
+
+	return nil
+}
+
+func (syncer *Syncer) deleteRemovedUsers(users []*User, myOUsers map[string]*User, key string) error {
+	deleted := 0
+	for _, user := range users {
+		if _, ok := myOUsers[syncer.getUserValue(user, key)]; ok {
+			continue
+		}
+
+		fmt.Printf("[syncer: %s/%s][ORPHAN] deleting local user '%s' (no longer present upstream)\n", syncer.Owner, syncer.Name, user.Name)
+		_, err := DeleteUser(user)
+		if err != nil {
+			fmt.Printf("[syncer: %s/%s][ORPHAN] failed to delete user '%s': %s\n", syncer.Owner, syncer.Name, user.Name, err.Error())
+			continue
+		}
+		deleted++
+	}
+	if deleted != 0 {
+		fmt.Printf("[syncer: %s/%s] orphan handling: %d deleted (policy=delete)\n", syncer.Owner, syncer.Name, deleted)
+	}
+	return nil
+}
+
+// syncsUserGroups reports whether the syncer reads the group membership of the users from the upstream directory
+func (syncer *Syncer) syncsUserGroups() bool {
+	return syncer.Type == "Google Workspace"
+}
+
+// syncUserGroups puts the existing users into the groups they have upstream, keeping the groups the upstream directory does not have
+func (syncer *Syncer) syncUserGroups(users []*User, oUsers []*OriginalUser, key string) error {
+	oGroups, err := syncer.getOriginalGroups()
+	if err != nil {
+		return err
+	}
+
+	// Users synced before also hold bare group names
+	upstreamGroups := map[string]bool{}
+	for _, oGroup := range oGroups {
+		upstreamGroups[oGroup.Name] = true
+		upstreamGroups[util.GetId(syncer.Organization, oGroup.Name)] = true
+	}
+
+	myUsers := map[string]*User{}
+	for _, user := range users {
+		myUsers[syncer.getUserValue(user, key)] = user
+	}
+
+	for _, oUser := range oUsers {
+		user, ok := myUsers[syncer.getUserValue(oUser, key)]
+		if !ok {
+			continue
+		}
+
+		groups := []string{}
+		for _, group := range user.Groups {
+			if !upstreamGroups[group] && !util.InSlice(groups, group) {
+				groups = append(groups, group)
+			}
+		}
+		for _, group := range oUser.Groups {
+			if !util.InSlice(groups, group) {
+				groups = append(groups, group)
+			}
+		}
+
+		if isSameGroupSet(user.Groups, groups) {
+			continue
+		}
+
+		fmt.Printf("Update groups of user: %s, %v -> %v\n", user.GetId(), user.Groups, groups)
+		user.Groups = groups
+		_, err = ormer.Engine.ID(core.PK{user.Owner, user.Name}).Cols("groups").Update(user)
+		if err != nil {
+			return err
+		}
+
+		_, err = userEnforcer.UpdateGroupsForUser(user.GetId(), user.Groups)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func isSameGroupSet(a []string, b []string) bool {
+	a = append([]string{}, a...)
+	b = append([]string{}, b...)
+	sort.Strings(a)
+	sort.Strings(b)
+	return strings.Join(a, "\n") == strings.Join(b, "\n")
 }

@@ -18,9 +18,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/casdoor/casdoor/util"
@@ -29,6 +32,14 @@ import (
 type Credential struct {
 	Value string `json:"value"`
 	Salt  string `json:"salt"`
+}
+
+func (syncer *Syncer) getHttpClient() *http.Client {
+	timeout := getSyncerHttpTimeout()
+	if syncer.Organization != "built-in" {
+		return util.NewInternetOnlyHttpClient(timeout)
+	}
+	return &http.Client{Timeout: timeout}
 }
 
 // Helper function to unmarshal JSON string into a target interface
@@ -287,46 +298,70 @@ func (syncer *Syncer) setUserByKeyValue(user *User, key string, value string) {
 		_ = unmarshalJSON(value, &user.MfaAccounts)
 	case "MfaItems":
 		_ = unmarshalJSON(value, &user.MfaItems)
+	case "Addresses":
+		_ = unmarshalJSON(value, &user.Addresses)
+	case "Groups":
+		user.Groups = []string{}
+		for _, group := range strings.Split(value, ",") {
+			if group = strings.TrimSpace(group); group != "" {
+				user.Groups = append(user.Groups, group)
+			}
+		}
 	}
 }
 
+var (
+	userJsonFieldIndexes     map[string]int
+	userJsonFieldIndexesOnce sync.Once
+)
+
+func getUserJsonFieldIndex(name string) (int, bool) {
+	userJsonFieldIndexesOnce.Do(func() {
+		userJsonFieldIndexes = map[string]int{}
+		userType := reflect.TypeOf(User{})
+		for i := 0; i < userType.NumField(); i++ {
+			field := userType.Field(i)
+			tag := field.Tag.Get("json")
+			if tag == "-" || !field.IsExported() {
+				continue
+			}
+
+			jsonName := strings.Split(tag, ",")[0]
+			if jsonName == "" {
+				jsonName = field.Name
+			}
+			userJsonFieldIndexes[jsonName] = i
+		}
+	})
+
+	index, ok := userJsonFieldIndexes[name]
+	return index, ok
+}
+
 func (syncer *Syncer) getUserValue(user *User, key string) string {
-	jsonData, _ := json.Marshal(user)
-	var mapData map[string]interface{}
-	if err := json.Unmarshal(jsonData, &mapData); err != nil {
-		fmt.Println("conversion failed:", err)
+	index, ok := getUserJsonFieldIndex(util.SnakeToCamel(key))
+	if !ok {
+		if key != "id" {
+			fmt.Printf("[syncer: %s/%s][WARN] key column '%s' missing on user '%s', falling back to id '%s' - user may be silently dropped or mis-merged\n",
+				syncer.Owner, syncer.Name, key, user.Name, user.Id)
+		}
 		return user.Id
 	}
 
-	camelKey := util.SnakeToCamel(key)
-	value := mapData[camelKey]
-
-	switch v := value.(type) {
-	case string:
-		return v
-	case nil:
-		// Do NOT silently return a wrong value. If the key column is missing
-		// the user will be dropped by the caller's map building, so at least
-		// surface a loud warning to make the problem visible.
-		if key != "id" {
-			fmt.Printf("[syncer: %s/%s][WARN] key column '%s' (json field '%s') missing on user '%s', falling back to id '%s' - user may be silently dropped or mis-merged\n",
-				syncer.Owner, syncer.Name, key, camelKey, user.Name, user.Id)
-		}
-		return user.Id
-	case float64:
-		// JSON numbers decode to float64. Format integers without ".000000".
-		if v == float64(int64(v)) {
-			return strconv.FormatInt(int64(v), 10)
-		}
-		return strconv.FormatFloat(v, 'f', -1, 64)
-	case int:
-		return strconv.Itoa(v)
-	case int64:
-		return strconv.FormatInt(v, 10)
-	case bool:
-		return strconv.FormatBool(v)
+	value := reflect.ValueOf(user).Elem().Field(index)
+	switch value.Kind() {
+	case reflect.String:
+		return value.String()
+	case reflect.Bool:
+		return strconv.FormatBool(value.Bool())
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return strconv.FormatInt(value.Int(), 10)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return strconv.FormatUint(value.Uint(), 10)
+	case reflect.Float32, reflect.Float64:
+		return strconv.FormatFloat(value.Float(), 'f', -1, 64)
 	default:
-		return fmt.Sprintf("%v", v)
+		return user.Id
 	}
 }
 
@@ -394,7 +429,7 @@ func (syncer *Syncer) getOriginalUsersFromMap(results []map[string]sql.NullStrin
 	return users
 }
 
-func (syncer *Syncer) getMapFromOriginalUser(user *OriginalUser) map[string]string {
+func (syncer *Syncer) GetMapFromOriginalUser(user *OriginalUser) map[string]string {
 	m := map[string]string{}
 	m["Name"] = user.Name
 	m["CreatedTime"] = user.CreatedTime
@@ -405,9 +440,12 @@ func (syncer *Syncer) getMapFromOriginalUser(user *OriginalUser) map[string]stri
 	m["Password"] = user.Password
 	m["PasswordSalt"] = user.PasswordSalt
 	m["DisplayName"] = user.DisplayName
+	m["FirstName"] = user.FirstName
+	m["LastName"] = user.LastName
 	m["Avatar"] = syncer.getFullAvatarUrl(user.Avatar)
 	m["PermanentAvatar"] = user.PermanentAvatar
 	m["Email"] = user.Email
+	m["EmailVerified"] = util.BoolToString(user.EmailVerified)
 	m["Phone"] = user.Phone
 	m["Location"] = user.Location
 	m["Address"] = strings.Join(user.Address, "|")
@@ -466,6 +504,12 @@ func (syncer *Syncer) getMapFromOriginalUser(user *OriginalUser) map[string]stri
 	m["ManagedAccounts"] = marshalToJSONString(user.ManagedAccounts)
 	m["MfaAccounts"] = marshalToJSONString(user.MfaAccounts)
 	m["MfaItems"] = marshalToJSONString(user.MfaItems)
+	m["Addresses"] = marshalToJSONString(user.Addresses)
+
+	// Sorted so that only a change of the membership changes the hash
+	groups := append([]string{}, user.Groups...)
+	sort.Strings(groups)
+	m["Groups"] = strings.Join(groups, ",")
 
 	m2 := map[string]string{}
 	for _, tableColumn := range syncer.TableColumns {

@@ -40,19 +40,38 @@ type Response struct {
 }
 
 func isMcpRequest(urlPath string) bool {
-	// "/api/mcp" is Casdoor's own MCP server, "/api/server/:owner/:name" is the MCP server proxy
-	return urlPath == "/api/mcp" || strings.HasPrefix(urlPath, "/api/server/")
+	// "/api/mcp" (or "/api/mcp/orgs/:organization") is Casdoor's own MCP server, "/api/server/:owner/:name" is the MCP server proxy
+	return object.IsBuiltinMcpPath(urlPath) || strings.HasPrefix(urlPath, "/api/server/")
+}
+
+// responseInvalidToken answers 401 with a challenge on the userinfo endpoint (RFC 6750 section 3.1,
+// RFC 9449 section 7.1), other APIs keep answering 200 with the error in the body
+func responseInvalidToken(ctx *context.Context, token *object.Token, errorCode string, error string) {
+	if isMcpRequest(ctx.Request.URL.Path) {
+		denyMcpRequest(ctx, error, true)
+		return
+	}
+
+	if ctx.Request.URL.Path == "/api/userinfo" {
+		challenge := fmt.Sprintf("Bearer error=\"%s\", error_description=%q", errorCode, error)
+		if (token != nil && token.TokenType == "DPoP") || strings.HasPrefix(ctx.Request.Header.Get("Authorization"), "DPoP ") {
+			challenge = fmt.Sprintf("DPoP error=\"%s\", error_description=%q, algs=\"%s\"", errorCode, error, strings.Join(object.DPoPSigningAlgs, " "))
+		}
+		ctx.Output.Header("WWW-Authenticate", challenge)
+		ctx.Output.SetStatus(http.StatusUnauthorized)
+	}
+	responseError(ctx, error)
 }
 
 func responseError(ctx *context.Context, error string, data ...interface{}) {
 	// ctx.ResponseWriter.WriteHeader(http.StatusForbidden)
 	urlPath := ctx.Request.URL.Path
 	if isMcpRequest(urlPath) {
-		denyMcpRequest(ctx, error)
+		denyMcpRequest(ctx, error, getSessionUser(ctx) == "")
 		return
 	}
 
-	resp := Response{Status: "error", Msg: error}
+	resp := Response{Status: "error", Msg: util.GetReadableError(error)}
 	switch len(data) {
 	case 2:
 		resp.Data2 = data[1]
@@ -67,9 +86,14 @@ func responseError(ctx *context.Context, error string, data ...interface{}) {
 	}
 }
 
+// getSessionAuthMethods returns the RFC 8176 "amr" values of the sign-in the session keeps the time of
+func getSessionAuthMethods(ctx *context.Context) []string {
+	methods, _ := ctx.Input.Session("authMethods").(string)
+	return strings.Fields(methods)
+}
+
 func getAcceptLanguage(ctx *context.Context) string {
-	language := ctx.Request.Header.Get("Accept-Language")
-	return conf.GetLanguage(language)
+	return conf.GetAcceptLanguage(ctx.Request.Header.Get("Accept-Language"))
 }
 
 func T(ctx *context.Context, error string) string {
@@ -80,41 +104,36 @@ func denyRequest(ctx *context.Context) {
 	responseError(ctx, T(ctx, "auth:Unauthorized operation"))
 }
 
-func denyMcpRequest(ctx *context.Context, message string) {
-	// Add WWW-Authenticate header per MCP Authorization spec (RFC 9728), so that the MCP
-	// client knows it should start the OAuth flow instead of treating the error as fatal
-	// Use the same logic as getOriginFromHost to determine the scheme
-	host := ctx.Request.Host
-	scheme := "https"
-	if !strings.Contains(host, ".") {
-		// localhost:8000 or computer-name:80
-		scheme = "http"
+// denyMcpRequest answers 401 with a challenge only when the request has no valid credential, so that the
+// MCP client starts the OAuth flow. A signed-in subject that is refused gets 403: a 401 would make the
+// client drop its credentials and sign in again for an operation that it still won't be allowed to do.
+func denyMcpRequest(ctx *context.Context, message string, isUnauthenticated bool) {
+	status := http.StatusForbidden
+	if isUnauthenticated {
+		status = http.StatusUnauthorized
+		challenge := fmt.Sprintf("Bearer realm=\"casdoor\", resource_metadata=\"%s\"", mcpself.GetResourceMetadataUrl(ctx.Request))
+		if object.IsBuiltinMcpPath(ctx.Request.URL.Path) {
+			challenge += fmt.Sprintf(", scope=\"%s\"", strings.Join(object.McpScopesSupported, " "))
+		}
+		ctx.Output.Header("WWW-Authenticate", challenge)
 	}
-	resourceMetadataUrl := fmt.Sprintf("%s://%s/.well-known/oauth-protected-resource", scheme, host)
-	ctx.Output.Header("WWW-Authenticate", fmt.Sprintf("Bearer realm=\"casdoor\", resource_metadata=\"%s\"", resourceMetadataUrl))
 
 	req := mcpself.McpRequest{}
 	err := json.Unmarshal(ctx.Input.RequestBody, &req)
-	if err != nil {
-		// the request body is not a JSON-RPC request, e.g., the GET request of the MCP proxy
-		ctx.Output.SetStatus(http.StatusUnauthorized)
-		ctx.Output.Body([]byte{})
-		return
-	}
-
-	if req.ID == nil {
-		ctx.Output.SetStatus(http.StatusAccepted)
+	if err != nil || req.ID == nil {
+		// the request body is not a JSON-RPC request (e.g., the GET request of the MCP proxy) or is a notification
+		ctx.Output.SetStatus(status)
 		ctx.Output.Body([]byte{})
 		return
 	}
 
 	resp := mcpself.BuildMcpResponse(req.ID, nil, &mcpself.McpError{
 		Code:    -32001,
-		Message: "Unauthorized",
+		Message: http.StatusText(status),
 		Data:    message,
 	})
 
-	ctx.Output.SetStatus(http.StatusUnauthorized)
+	ctx.Output.SetStatus(status)
 	_ = ctx.Output.JSON(resp, true, false)
 }
 
@@ -143,7 +162,7 @@ func getUsernameByClientIdSecret(ctx *context.Context) (string, error) {
 		return "", fmt.Errorf("Application not found for client ID: %s", clientId)
 	}
 
-	if application.ClientSecret != clientSecret {
+	if !application.IsClientSecretValid(clientSecret) {
 		if fromBasicAuth {
 			// Same as above: the secret mismatch may be due to proxy-level Basic Auth credentials.
 			return "", nil
@@ -151,18 +170,22 @@ func getUsernameByClientIdSecret(ctx *context.Context) (string, error) {
 		return "", fmt.Errorf("Incorrect client secret for application: %s", application.Name)
 	}
 
-	for _, tag := range application.Tags {
-		if tag == "dcr" {
-			return fmt.Sprintf("app-dcr/%s", application.Name), nil
-		}
-	}
-	return fmt.Sprintf("app/%s", application.Name), nil
+	return object.GetAppUserId(application), nil
 }
 
 func getUsernameByAccessKey(ctx *context.Context) (string, error) {
 	accessKey := ctx.Input.Query("accessKey")
 	accessSecret := ctx.Input.Query("accessSecret")
+	// the agent platforms that only send fixed headers to an MCP server, e.g. Alibaba Cloud Bailian, Baidu Qianfan and Coze
+	if accessKey == "" && accessSecret == "" && (strings.HasPrefix(ctx.Request.URL.Path, "/api/server/") || object.IsBuiltinMcpPath(ctx.Request.URL.Path)) {
+		accessKey = ctx.Request.Header.Get("X-Casdoor-Access-Key")
+		accessSecret = ctx.Request.Header.Get("X-Casdoor-Access-Secret")
+	}
+	return getUsernameByKeyPair(accessKey, accessSecret)
+}
 
+// getUsernameByKeyPair authenticates an access key of the "Keys" page, which belongs to a user or an application
+func getUsernameByKeyPair(accessKey string, accessSecret string) (string, error) {
 	if accessKey == "" || accessSecret == "" {
 		return "", nil
 	}
@@ -194,6 +217,13 @@ func getUsernameByAccessKey(ctx *context.Context) (string, error) {
 	}
 
 	if key.User != "" {
+		isUserActive, err := key.IsUserActive()
+		if err != nil {
+			return "", err
+		}
+		if !isUserActive {
+			return "", fmt.Errorf("The user of access key: %s is forbidden or deleted", key.Name)
+		}
 		return util.GetId(key.Organization, key.User), nil
 	}
 
@@ -214,6 +244,8 @@ func getSessionUser(ctx *context.Context) string {
 }
 
 func setSessionUser(ctx *context.Context, user string) {
+	ctx.Input.SetData(requestCredentialUserKey, user)
+
 	err := ctx.Input.CruSession.Set(stdcontext.Background(), "username", user)
 	if err != nil {
 		panic(err)
@@ -221,6 +253,50 @@ func setSessionUser(ctx *context.Context, user string) {
 
 	// https://github.com/beego/beego/issues/3445#issuecomment-455411915
 	ctx.Input.CruSession.SessionRelease(stdcontext.Background(), ctx.ResponseWriter)
+}
+
+func setSessionSigninToken(ctx *context.Context, userId string, token *object.Token) {
+	tokenId, _ := ctx.Input.CruSession.Get(stdcontext.Background(), object.SessionSigninTokenId).(string)
+	if tokenId == "" && getSessionUser(ctx) == userId {
+		return
+	}
+
+	err := ctx.Input.CruSession.Set(stdcontext.Background(), object.SessionSigninTokenId, token.GetId())
+	if err != nil {
+		panic(err)
+	}
+}
+
+func clearSessionOfRevokedToken(ctx *context.Context) error {
+	tokenId, _ := ctx.Input.CruSession.Get(stdcontext.Background(), object.SessionSigninTokenId).(string)
+	if tokenId == "" {
+		return nil
+	}
+
+	token, err := object.GetToken(tokenId)
+	if err != nil {
+		return err
+	}
+	if token != nil && token.ExpiresIn > 0 {
+		isExpired, _ := util.IsTokenExpired(token.CreatedTime, token.ExpiresIn)
+		if !isExpired {
+			return nil
+		}
+	}
+
+	return clearSessionOfToken(ctx)
+}
+
+// clearSessionOfToken signs out the session that AutoSigninFilter created from an access token
+func clearSessionOfToken(ctx *context.Context) error {
+	for _, key := range []string{"username", "SessionData", "accessToken", "scope", "aud", object.SessionSigninTokenId} {
+		err := ctx.Input.CruSession.Delete(stdcontext.Background(), key)
+		if err != nil {
+			return err
+		}
+	}
+	ctx.Input.CruSession.SessionRelease(stdcontext.Background(), ctx.ResponseWriter)
+	return nil
 }
 
 func setSessionExpire(ctx *context.Context, ExpireTime int64) {

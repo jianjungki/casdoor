@@ -14,11 +14,37 @@
 
 import {authConfig} from "@/auth/Auth";
 import * as Setting from "@/lib/setting";
+import {getDeviceId} from "@/lib/device";
+import {getDeviceAssertion} from "@/lib/device-agent";
 
 export function getAccount(query: any = "") {
   return fetch(`${authConfig.serverUrl}/api/get-account${query}`, {
     method: "GET",
     credentials: "include",
+    headers: {
+      "Accept-Language": Setting.getAcceptLanguage(),
+    },
+  }).then(res => res.json());
+}
+
+export function getInitAdminStatus() {
+  return fetch(`${authConfig.serverUrl}/api/get-init-admin-status`, {
+    method: "GET",
+    credentials: "include",
+    headers: {
+      "Accept-Language": Setting.getAcceptLanguage(),
+    },
+  }).then(res => res.json());
+}
+
+export function initAdminPassword(password: string) {
+  const formData = new FormData();
+  formData.append("password", password);
+
+  return fetch(`${authConfig.serverUrl}/api/init-admin-password`, {
+    method: "POST",
+    credentials: "include",
+    body: formData,
     headers: {
       "Accept-Language": Setting.getAcceptLanguage(),
     },
@@ -60,9 +86,20 @@ export function oAuthParamsToQuery(oAuthParams) {
   const resourceQuery = oAuthParams.resource
     ? `&resource=${encodeURIComponent(oAuthParams.resource)}`
     : "";
+  // prompt=login and max_age decide whether the existing session is enough to sign in
+  const promptQuery = oAuthParams.prompt
+    ? `&prompt=${encodeURIComponent(oAuthParams.prompt)}`
+    : "";
+  const maxAgeQuery = oAuthParams.maxAge
+    ? `&max_age=${encodeURIComponent(oAuthParams.maxAge)}`
+    : "";
+  // the organization a URL client_id (client ID metadata document) is added to
+  const organizationQuery = oAuthParams.organization
+    ? `&organization=${encodeURIComponent(oAuthParams.organization)}`
+    : "";
 
   // code
-  return `?clientId=${oAuthParams.clientId}&responseType=${oAuthParams.responseType}&redirectUri=${encodeURIComponent(oAuthParams.redirectUri)}&type=${oAuthParams.type}&scope=${oAuthParams.scope}&state=${oAuthParams.state}&nonce=${oAuthParams.nonce}&code_challenge_method=${oAuthParams.challengeMethod}&code_challenge=${oAuthParams.codeChallenge}${resourceQuery}`;
+  return `?clientId=${encodeURIComponent(oAuthParams.clientId)}&responseType=${encodeURIComponent(oAuthParams.responseType)}&redirectUri=${encodeURIComponent(oAuthParams.redirectUri)}&type=${encodeURIComponent(oAuthParams.type)}&scope=${encodeURIComponent(oAuthParams.scope)}&state=${encodeURIComponent(oAuthParams.state)}&nonce=${encodeURIComponent(oAuthParams.nonce)}&code_challenge_method=${encodeURIComponent(oAuthParams.challengeMethod)}&code_challenge=${encodeURIComponent(oAuthParams.codeChallenge)}${resourceQuery}${promptQuery}${maxAgeQuery}${organizationQuery}`;
 }
 
 export function getApplicationLogin(params) {
@@ -113,6 +150,48 @@ export function cancelDeviceLogin(userCode, cancelToken) {
   }).then(res => res.json());
 }
 
+export function getCibaRequest(id: string) {
+  return fetch(`${authConfig.serverUrl}/api/login/oauth/ciba-request?requestId=${encodeURIComponent(id)}`, {
+    method: "GET",
+    credentials: "include",
+    headers: {
+      "Accept-Language": Setting.getAcceptLanguage(),
+    },
+  }).then(res => res.json());
+}
+
+export function answerCibaRequest(id: string, approve: boolean) {
+  return fetch(`${authConfig.serverUrl}/api/login/oauth/ciba-answer?requestId=${encodeURIComponent(id)}&approve=${approve}`, {
+    method: "POST",
+    credentials: "include",
+    headers: {
+      "Accept-Language": Setting.getAcceptLanguage(),
+    },
+  }).then(res => res.json());
+}
+
+export function beginCibaPasskey(id: string) {
+  return fetch(`${authConfig.serverUrl}/api/login/oauth/ciba-passkey-begin?requestId=${encodeURIComponent(id)}`, {
+    method: "GET",
+    credentials: "include",
+    headers: {
+      "Accept-Language": Setting.getAcceptLanguage(),
+    },
+  }).then(res => res.json());
+}
+
+export function approveCibaRequestWithPasskey(id: string, assertion: any) {
+  return fetch(`${authConfig.serverUrl}/api/login/oauth/ciba-answer?requestId=${encodeURIComponent(id)}&approve=true`, {
+    method: "POST",
+    credentials: "include",
+    headers: {
+      "Accept-Language": Setting.getAcceptLanguage(),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(assertion),
+  }).then(res => res.json());
+}
+
 export function completeDeviceLogin(deviceCode, oAuthParams) {
   return fetch(`${authConfig.serverUrl}/api/device-auth-complete?deviceCode=${encodeURIComponent(deviceCode)}${oAuthParamsToQuery(oAuthParams).replace("?", "&")}`, {
     method: "POST",
@@ -123,27 +202,35 @@ export function completeDeviceLogin(deviceCode, oAuthParams) {
   }).then(res => res.json());
 }
 
-export function login(values, oAuthParams) {
+// the device agent signs a challenge for each sign-in of an organization that uses device trust
+async function getLoginHeaders(values): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "Accept-Language": Setting.getAcceptLanguage(),
+    "X-Casdoor-Device": getDeviceId(),
+  };
+  const assertion = await getDeviceAssertion(values?.organization);
+  if (assertion) {
+    headers["X-Casdoor-Device-Assertion"] = assertion;
+  }
+  return headers;
+}
+
+export async function login(values, oAuthParams) {
   return fetch(`${authConfig.serverUrl}/api/login${oAuthParamsToQuery(oAuthParams)}`, {
     method: "POST",
     credentials: "include",
     body: JSON.stringify(values),
-    headers: {
-      "Content-Type": "application/json",
-      "Accept-Language": Setting.getAcceptLanguage(),
-    },
+    headers: await getLoginHeaders(values),
   }).then(res => res.json());
 }
 
-export function loginCas(values, params) {
+export async function loginCas(values, params) {
   return fetch(`${authConfig.serverUrl}/api/login?service=${params.service}`, {
     method: "POST",
     credentials: "include",
     body: JSON.stringify(values),
-    headers: {
-      "Content-Type": "application/json",
-      "Accept-Language": Setting.getAcceptLanguage(),
-    },
+    headers: await getLoginHeaders(values),
   }).then(res => res.json());
 }
 
@@ -169,8 +256,8 @@ export function unlink(values) {
   }).then(res => res.json());
 }
 
-export function getSamlLogin(providerId, relayState) {
-  return fetch(`${authConfig.serverUrl}/api/get-saml-login?id=${providerId}&relayState=${relayState}`, {
+export function getSamlLogin(providerId, relayState, loginHint = "") {
+  return fetch(`${authConfig.serverUrl}/api/get-saml-login?id=${providerId}&relayState=${relayState}&loginHint=${encodeURIComponent(loginHint)}`, {
     method: "GET",
     credentials: "include",
     headers: {

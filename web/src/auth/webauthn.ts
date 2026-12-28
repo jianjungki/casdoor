@@ -38,9 +38,11 @@ export function signInWithWebAuthn(
       const response = assertion.response;
       const resourceQuery = oAuthParams?.resource ? `&resource=${encodeURIComponent(oAuthParams.resource)}` : "";
 
-      let finishUrl = `${Setting.ServerUrl}/api/webauthn/signin/finish?responseType=${values["type"]}`;
+      let finishUrl = `${Setting.ServerUrl}/api/webauthn/signin/finish?responseType=${values["type"]}&application=${encodeURIComponent(application.name)}`;
       if (values["type"] === "code") {
-        finishUrl = `${Setting.ServerUrl}/api/webauthn/signin/finish?responseType=${values["type"]}&clientId=${oAuthParams.clientId}&scope=${oAuthParams.scope}&redirectUri=${oAuthParams.redirectUri}&nonce=${oAuthParams.nonce}&state=${oAuthParams.state}&codeChallenge=${oAuthParams.codeChallenge}&challengeMethod=${oAuthParams.challengeMethod}${resourceQuery}`;
+        finishUrl = `${Setting.ServerUrl}/api/webauthn/signin/finish?responseType=${values["type"]}&clientId=${encodeURIComponent(oAuthParams.clientId)}&scope=${encodeURIComponent(oAuthParams.scope)}&redirectUri=${encodeURIComponent(oAuthParams.redirectUri)}&nonce=${encodeURIComponent(oAuthParams.nonce)}&state=${encodeURIComponent(oAuthParams.state)}&code_challenge_method=${encodeURIComponent(oAuthParams.challengeMethod)}&code_challenge=${encodeURIComponent(oAuthParams.codeChallenge)}${resourceQuery}`;
+      } else if (values["type"] === "saml") {
+        finishUrl += `&samlRequest=${encodeURIComponent(values["samlRequest"] ?? "")}`;
       }
 
       return fetch(finishUrl, {

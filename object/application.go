@@ -15,6 +15,7 @@
 package object
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -27,6 +28,7 @@ type SigninMethod struct {
 	Name        string `xorm:"varchar(100) notnull pk" json:"name"`
 	DisplayName string `xorm:"varchar(100)" json:"displayName"`
 	Rule        string `json:"rule"`
+	SkipMfa     bool   `json:"skipMfa,omitempty"`
 }
 
 const (
@@ -93,6 +95,21 @@ type ScopeItem struct {
 	Tools       []string `json:"tools"` // MCP tools allowed by this scope
 }
 
+// UnmarshalJSON also takes a scope given by its name alone, as in ["openid", "profile"]
+func (item *ScopeItem) UnmarshalJSON(data []byte) error {
+	var name string
+	if json.Unmarshal(data, &name) == nil {
+		*item = ScopeItem{Name: name}
+		return nil
+	}
+
+	type scopeItem ScopeItem
+	if err := json.Unmarshal(data, (*scopeItem)(item)); err != nil {
+		return fmt.Errorf("a scope should be a name or an object like {\"name\": \"openid\"}, not: %s", string(data))
+	}
+	return nil
+}
+
 type Application struct {
 	Owner       string `xorm:"varchar(100) notnull pk" json:"owner"`
 	Name        string `xorm:"varchar(100) notnull pk" json:"name"`
@@ -107,7 +124,7 @@ type Application struct {
 	Title                        string          `xorm:"varchar(100)" json:"title"`
 	Favicon                      string          `xorm:"varchar(200)" json:"favicon"`
 	Order                        int             `json:"order"`
-	HomepageUrl                  string          `xorm:"varchar(100)" json:"homepageUrl"`
+	HomepageUrl                  string          `xorm:"text" json:"homepageUrl"`
 	Description                  string          `xorm:"mediumtext" json:"description"`
 	Organization                 string          `xorm:"varchar(100)" json:"organization"`
 	Cert                         string          `xorm:"varchar(100)" json:"cert"`
@@ -115,67 +132,104 @@ type Application struct {
 	DefaultTag                   string          `xorm:"varchar(100)" json:"defaultTag"`
 	HeaderHtml                   string          `xorm:"mediumtext" json:"headerHtml"`
 	PageHtml                     string          `xorm:"mediumtext" json:"pageHtml"`
+	EnableCustomScript           bool            `json:"enableCustomScript"`
 	EnablePassword               bool            `json:"enablePassword"`
 	EnableSignUp                 bool            `json:"enableSignUp"`
+	DisableSelfSignup            bool            `json:"disableSelfSignup"`
+	SignupApproval               bool            `json:"signupApproval"`
 	EnableGuestSignin            bool            `json:"enableGuestSignin"`
 	DisableSignin                bool            `json:"disableSignin"`
 	EnableSigninSession          bool            `json:"enableSigninSession"`
 	EnableAutoSignin             bool            `json:"enableAutoSignin"`
 	EnableCodeSignin             bool            `json:"enableCodeSignin"`
+	CodeSigninGroups             []string        `xorm:"varchar(1000)" json:"codeSigninGroups"`
 	EnableExclusiveSignin        bool            `json:"enableExclusiveSignin"`
+	MaxSessions                  int             `json:"maxSessions"`
+	InactiveTimeoutMinutes       int             `json:"inactiveTimeoutMinutes"`
 	EnableSamlCompress           bool            `json:"enableSamlCompress"`
 	EnableSamlC14n10             bool            `json:"enableSamlC14n10"`
 	EnableSamlPostBinding        bool            `json:"enableSamlPostBinding"`
 	DisableSamlAttributes        bool            `json:"disableSamlAttributes"`
 	EnableSamlAssertionSignature bool            `json:"enableSamlAssertionSignature"`
 	UseEmailAsSamlNameId         bool            `json:"useEmailAsSamlNameId"`
+	SamlNameIdTemplate           string          `xorm:"mediumtext" json:"samlNameIdTemplate"`
 	EnableWebAuthn               bool            `json:"enableWebAuthn"`
 	EnableLinkWithEmail          bool            `json:"enableLinkWithEmail"`
 	OrgChoiceMode                string          `json:"orgChoiceMode"`
 	SamlReplyUrl                 string          `xorm:"varchar(500)" json:"samlReplyUrl"`
+	SamlSingleLogoutUrl          string          `xorm:"mediumtext" json:"samlSingleLogoutUrl"`
 	Providers                    []*ProviderItem `xorm:"mediumtext" json:"providers"`
-	SigninMethods                []*SigninMethod `xorm:"varchar(2000)" json:"signinMethods"`
-	SignupItems                  []*SignupItem   `xorm:"varchar(3000)" json:"signupItems"`
+	SigninMethods                []*SigninMethod `xorm:"text" json:"signinMethods"`
+	SignupItems                  []*SignupItem   `xorm:"text" json:"signupItems"`
 	SigninItems                  []*SigninItem   `xorm:"mediumtext" json:"signinItems"`
 	GrantTypes                   []string        `xorm:"varchar(1000)" json:"grantTypes"`
 	OrganizationObj              *Organization   `xorm:"-" json:"organizationObj"`
 	CertPublicKey                string          `xorm:"-" json:"certPublicKey"`
 	Tags                         []string        `xorm:"mediumtext" json:"tags"`
+	Group                        string          `xorm:"varchar(100)" json:"group"`
+	PortalUrl                    string          `xorm:"varchar(500)" json:"portalUrl"`
+	HideInPortal                 bool            `json:"hideInPortal"`
 	SamlAttributes               []*SamlItem     `xorm:"varchar(1000)" json:"samlAttributes"`
 	SamlHashAlgorithm            string          `xorm:"varchar(20)" json:"samlHashAlgorithm"`
 	SamlC14nPrefix               string          `xorm:"varchar(100)" json:"samlC14nPrefix"`
 	IsShared                     bool            `json:"isShared"`
+	ExternalUsers                []string        `xorm:"mediumtext" json:"externalUsers"`
+	ExternalGroups               []string        `xorm:"mediumtext" json:"externalGroups"`
 	IpRestriction                string          `json:"ipRestriction"`
 
-	ClientId                string     `xorm:"varchar(100)" json:"clientId"`
-	ClientSecret            string     `xorm:"varchar(100)" json:"clientSecret"`
-	ClientCert              string     `xorm:"varchar(100)" json:"clientCert"`
-	RedirectUris            []string   `xorm:"varchar(1000)" json:"redirectUris"`
-	BackchannelLogoutUri    string     `xorm:"varchar(500)" json:"backchannelLogoutUri"`
-	ForcedRedirectOrigin    string     `xorm:"varchar(100)" json:"forcedRedirectOrigin"`
-	TokenFormat             string     `xorm:"varchar(100)" json:"tokenFormat"`
-	TokenSigningMethod      string     `xorm:"varchar(100)" json:"tokenSigningMethod"`
-	TokenFields             []string   `xorm:"varchar(1000)" json:"tokenFields"`
-	TokenAttributes         []*JwtItem `xorm:"mediumtext" json:"tokenAttributes"`
-	ExpireInHours           float64    `json:"expireInHours"`
-	RefreshExpireInHours    float64    `json:"refreshExpireInHours"`
-	CookieExpireInHours     int64      `json:"cookieExpireInHours"`
-	SignupUrl               string     `xorm:"varchar(200)" json:"signupUrl"`
-	SigninUrl               string     `xorm:"varchar(200)" json:"signinUrl"`
-	ForgetUrl               string     `xorm:"varchar(200)" json:"forgetUrl"`
-	AffiliationUrl          string     `xorm:"varchar(100)" json:"affiliationUrl"`
-	IpWhitelist             string     `xorm:"varchar(200)" json:"ipWhitelist"`
-	TermsOfUse              string     `xorm:"varchar(200)" json:"termsOfUse"`
-	SignupHtml              string     `xorm:"mediumtext" json:"signupHtml"`
-	SigninHtml              string     `xorm:"mediumtext" json:"signinHtml"`
-	ThemeData               *ThemeData `xorm:"json" json:"themeData"`
-	FooterHtml              string     `xorm:"mediumtext" json:"footerHtml"`
-	FormCss                 string     `xorm:"text" json:"formCss"`
-	FormCssMobile           string     `xorm:"text" json:"formCssMobile"`
-	FormOffset              int        `json:"formOffset"`
-	FormSideHtml            string     `xorm:"mediumtext" json:"formSideHtml"`
-	FormBackgroundUrl       string     `xorm:"varchar(200)" json:"formBackgroundUrl"`
-	FormBackgroundUrlMobile string     `xorm:"varchar(200)" json:"formBackgroundUrlMobile"`
+	// the providers whose accounts the application (an agent) may use for the user, see VaultCredential
+	VaultProviders []string `xorm:"varchar(1000)" json:"vaultProviders"`
+	// the RFC 9396 authorization_details types the application may ask the user to approve
+	AuthorizationDetailsTypes []string `xorm:"varchar(1000)" json:"authorizationDetailsTypes"`
+	// the user approves an action of the application with a passkey, whose signature covers the action
+	RequirePasskeyForApproval bool `json:"requirePasskeyForApproval"`
+	// how many agents may act in a chain of token exchanges that reaches the application, 0 for no limit
+	MaxDelegationDepth int `json:"maxDelegationDepth"`
+
+	ClientId                string                 `xorm:"varchar(100)" json:"clientId"`
+	ClientSecret            string                 `xorm:"varchar(100)" json:"clientSecret"`
+	ClientCert              string                 `xorm:"varchar(100)" json:"clientCert"`
+	FederatedCredentials    []*FederatedCredential `xorm:"mediumtext" json:"federatedCredentials"`
+	RedirectUris            []string               `xorm:"text" json:"redirectUris"`
+	BackchannelLogoutUri    string                 `xorm:"varchar(500)" json:"backchannelLogoutUri"`
+	ForcedRedirectOrigin    string                 `xorm:"varchar(100)" json:"forcedRedirectOrigin"`
+	TokenFormat             string                 `xorm:"varchar(100)" json:"tokenFormat"`
+	TokenSigningMethod      string                 `xorm:"varchar(100)" json:"tokenSigningMethod"`
+	TokenFields             []string               `xorm:"varchar(1000)" json:"tokenFields"`
+	TokenAttributes         []*JwtItem             `xorm:"mediumtext" json:"tokenAttributes"`
+	TokenGroupFormat        string                 `xorm:"varchar(100)" json:"tokenGroupFormat"`
+	ExpireInHours           float64                `json:"expireInHours"`
+	RefreshExpireInHours    float64                `json:"refreshExpireInHours"`
+	DisableRefreshRotation  bool                   `json:"disableRefreshRotation"`
+	CookieExpireInHours     int64                  `json:"cookieExpireInHours"`
+	EnableSlidingSession    bool                   `json:"enableSlidingSession"`
+	EnableStepUpMfa         bool                   `json:"enableStepUpMfa"`
+	StepUpMfaTypes          []string               `xorm:"varchar(200)" json:"stepUpMfaTypes"`
+	StepUpExpireInSeconds   int                    `json:"stepUpExpireInSeconds"`
+	SignupUrl               string                 `xorm:"text" json:"signupUrl"`
+	SigninUrl               string                 `xorm:"text" json:"signinUrl"`
+	ForgetUrl               string                 `xorm:"text" json:"forgetUrl"`
+	AffiliationUrl          string                 `xorm:"text" json:"affiliationUrl"`
+	IpWhitelist             string                 `xorm:"varchar(200)" json:"ipWhitelist"`
+	TermsOfUse              string                 `xorm:"varchar(200)" json:"termsOfUse"`
+	PrivacyPolicy           string                 `xorm:"mediumtext" json:"privacyPolicy"`
+	SignupHtml              string                 `xorm:"mediumtext" json:"signupHtml"`
+	SigninHtml              string                 `xorm:"mediumtext" json:"signinHtml"`
+	ThemeData               *ThemeData             `xorm:"json" json:"themeData"`
+	FooterHtml              string                 `xorm:"mediumtext" json:"footerHtml"`
+	FormCss                 string                 `xorm:"text" json:"formCss"`
+	FormCssMobile           string                 `xorm:"text" json:"formCssMobile"`
+	FormOffset              int                    `json:"formOffset"`
+	FormSideHtml            string                 `xorm:"mediumtext" json:"formSideHtml"`
+	FormBackgroundUrl       string                 `xorm:"varchar(200)" json:"formBackgroundUrl"`
+	FormBackgroundUrlMobile string                 `xorm:"varchar(200)" json:"formBackgroundUrlMobile"`
+	FormBackgroundUrlDark   string                 `xorm:"varchar(200)" json:"formBackgroundUrlDark"`
+	FormBackgroundUrls      []string               `xorm:"text" json:"formBackgroundUrls"`
+
+	// PreviousClientSecret stays valid until PreviousClientSecretExpireTime (RFC3339), so that a rotated
+	// secret can be rolled out to the clients without a moment in which they all fail
+	PreviousClientSecret           string `xorm:"varchar(100)" json:"previousClientSecret"`
+	PreviousClientSecretExpireTime string `xorm:"varchar(100)" json:"previousClientSecretExpireTime"`
 
 	FailedSigninLimit      int `json:"failedSigninLimit"`
 	FailedSigninFrozenTime int `json:"failedSigninFrozenTime"`
@@ -185,14 +239,49 @@ type Application struct {
 
 	// Reverse proxy fields
 	Domain       string   `xorm:"varchar(100)" json:"domain"`
-	OtherDomains []string `xorm:"varchar(1000)" json:"otherDomains"`
+	OtherDomains []string `xorm:"text" json:"otherDomains"`
 	UpstreamHost string   `xorm:"varchar(100)" json:"upstreamHost"`
 	SslMode      string   `xorm:"varchar(100)" json:"sslMode"`
 	SslCert      string   `xorm:"varchar(100)" json:"sslCert"`
 
+	// FormFill signs users into legacy systems without SSO by filling their sign-in forms with the managed accounts
+	FormFill *FormFill `xorm:"json" json:"formFill"`
+
+	Provisioning *ProvisioningConfig `xorm:"json" json:"provisioning"`
+
 	CertObj *Cert `xorm:"-"`
 
 	RegistrationAccessToken string `xorm:"varchar(100)" json:"registrationAccessToken"`
+	TokenEndpointAuthMethod string `xorm:"varchar(100)" json:"tokenEndpointAuthMethod"`
+
+	RequirePushedAuthorizationRequests bool `json:"requirePushedAuthorizationRequests"`
+}
+
+// IsMfaSkippedForSigninMethod tells whether a sign-in by the method goes without the MFA
+// challenge, for an organization that trusts the method (e.g. the mailbox of a magic link)
+func (application *Application) IsMfaSkippedForSigninMethod(name string) bool {
+	if application == nil || name == "" {
+		return false
+	}
+
+	for _, signinMethod := range application.SigninMethods {
+		if signinMethod != nil && signinMethod.Name == name {
+			return signinMethod.SkipMfa
+		}
+	}
+
+	return false
+}
+
+// IsMfaSkippedForProvider tells whether a sign-in by the provider goes without the MFA
+// challenge, for an identity provider that already authenticates the user strongly
+func (application *Application) IsMfaSkippedForProvider(providerName string) bool {
+	if application == nil {
+		return false
+	}
+
+	providerItem := application.GetProviderItem(providerName)
+	return providerItem != nil && providerItem.SkipMfa
 }
 
 func (application *Application) HasSigninMethod(name string) bool {
@@ -304,11 +393,54 @@ func getApplication(owner string, name string) (*Application, error) {
 	}
 }
 
+func GetApplicationByOrganizationAndName(organization string, name string) (*Application, error) {
+	if organization == "" || name == "" {
+		return nil, nil
+	}
+
+	realApplicationName, sharedOrg := util.GetSharedOrgFromApp(name)
+
+	application := Application{}
+	existed, err := ormer.Engine.Where("organization = ?", organization).And("name = ?", realApplicationName).Get(&application)
+	if err != nil {
+		return nil, err
+	}
+
+	if !existed {
+		return nil, nil
+	}
+
+	if application.IsShared && sharedOrg != "" {
+		application.Organization = sharedOrg
+	}
+
+	err = extendApplicationWithProviders(&application)
+	if err != nil {
+		return nil, err
+	}
+
+	err = extendApplicationWithOrg(&application)
+	if err != nil {
+		return nil, err
+	}
+
+	err = extendApplicationWithSigninMethods(&application)
+	if err != nil {
+		return nil, err
+	}
+	err = extendApplicationWithSigninItems(&application)
+	if err != nil {
+		return nil, err
+	}
+
+	return &application, nil
+}
+
 func GetApplicationByOrganizationName(organization string) (*Application, error) {
 	application := Application{}
 	existed, err := ormer.Engine.Where("organization=?", organization).Get(&application)
 	if err != nil {
-		return nil, nil
+		return nil, err
 	}
 
 	if existed {
@@ -358,7 +490,7 @@ func GetApplicationByUserId(userId string) (application *Application, err error)
 		return nil, err
 	}
 	if IsAppUser(userId) {
-		application, err = getApplication("admin", name)
+		application, err = getAppUserApplication(name)
 		return
 	}
 
@@ -373,7 +505,11 @@ func GetApplicationByUserId(userId string) (application *Application, err error)
 func GetApplicationByClientId(clientId string) (*Application, error) {
 	application := Application{}
 
-	realClientId, sharedOrg := util.GetSharedOrgFromApp(clientId)
+	realClientId, sharedOrg := clientId, ""
+	// a URL client_id may contain "-org-" in its path
+	if !IsClientIdMetadataUrl(clientId) {
+		realClientId, sharedOrg = util.GetSharedOrgFromApp(clientId)
+	}
 
 	existed, err := ormer.Engine.Where("client_id=?", realClientId).Get(&application)
 	if err != nil {
@@ -434,8 +570,20 @@ func UpdateApplication(id string, application *Application, isGlobalAdmin bool, 
 	}
 
 	if !isGlobalAdmin {
-		KeepApplicationCustomHtml(application, oldApplication)
+		err = CheckApplicationCustomHtml(application, oldApplication)
+		if err != nil {
+			return false, err
+		}
 	}
+
+	if len(columns) == 0 || util.InSlice(columns, "footer_html") {
+		err = CheckApplicationFooterEdition(application, oldApplication.FooterHtml)
+		if err != nil {
+			return false, err
+		}
+	}
+
+	application.Owner = owner
 
 	if name == "app-built-in" {
 		application.Name = name
@@ -484,17 +632,22 @@ func UpdateApplication(id string, application *Application, isGlobalAdmin bool, 
 	if application.ClientSecret == "***" {
 		session = session.Omit("client_secret")
 	}
+	if application.PreviousClientSecret == "***" {
+		session = session.Omit("previous_client_secret")
+	}
 	affected, err := session.Update(application)
 	if err != nil {
 		return false, err
 	}
 
+	ClearProvisioningApplicationCache()
 	return affected != 0, nil
 }
 
-func AddApplication(application *Application) (bool, error) {
-	if application.Owner == "" {
-		application.Owner = "admin"
+func AddApplication(application *Application, lang string) (bool, error) {
+	application.Owner = "admin"
+	if application.CreatedTime == "" {
+		application.CreatedTime = util.GetCurrentTime()
 	}
 	if application.Organization == "" {
 		application.Organization = "built-in"
@@ -521,6 +674,13 @@ func AddApplication(application *Application) (bool, error) {
 
 		application.TokenFields = tokenFields
 	}
+	if application.ExpireInHours == 0 {
+		expireInHours, refreshExpireInHours, _ := getDcrTokenLifetimes(nil)
+		application.ExpireInHours = expireInHours
+		if application.RefreshExpireInHours == 0 {
+			application.RefreshExpireInHours = refreshExpireInHours
+		}
+	}
 
 	app, err := GetApplicationByClientId(application.ClientId)
 	if err != nil {
@@ -528,14 +688,14 @@ func AddApplication(application *Application) (bool, error) {
 	}
 
 	if app != nil {
-		return false, nil
+		return false, fmt.Errorf(i18n.Translate(lang, "general:The client ID: %s is already used by another application"), application.ClientId)
 	}
 
 	if application.IsShared == true && application.Organization != "built-in" {
 		return false, fmt.Errorf("only applications belonging to built-in organization can be shared")
 	}
 
-	err = checkMultipleCaptchaProviders(application, "en")
+	err = checkMultipleCaptchaProviders(application, lang)
 	if err != nil {
 		return false, err
 	}
@@ -556,7 +716,7 @@ func AddApplication(application *Application) (bool, error) {
 		return false, err
 	}
 
-	err = validateCustomScopes(application.CustomScopes, "en")
+	err = validateCustomScopes(application.CustomScopes, lang)
 	if err != nil {
 		return false, err
 	}
@@ -567,7 +727,7 @@ func AddApplication(application *Application) (bool, error) {
 
 	affected, err := ormer.Engine.Insert(application)
 	if err != nil {
-		return false, nil
+		return false, err
 	}
 
 	return affected != 0, nil

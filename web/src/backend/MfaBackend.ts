@@ -62,6 +62,11 @@ export function DeleteMfa(values) {
   const formData = new FormData();
   formData.append("owner", values.owner);
   formData.append("name", values.name);
+  for (const key of ["password", "passcode", "recoveryCode"]) {
+    if (values[key]) {
+      formData.append(key, values[key]);
+    }
+  }
   return fetch(`${Setting.ServerUrl}/api/delete-mfa`, {
     method: "POST",
     credentials: "include",
@@ -79,4 +84,79 @@ export function SetPreferredMfa(values) {
     credentials: "include",
     body: formData,
   }).then((res) => res.json());
+}
+
+export function sendMfaPush(values: {provider?: string; receiver?: string; application?: string}) {
+  const formData = new FormData();
+  formData.append("provider", values.provider ?? "");
+  formData.append("receiver", values.receiver ?? "");
+  formData.append("application", values.application ?? "");
+  return fetch(`${Setting.ServerUrl}/api/mfa/push/send`, {
+    method: "POST",
+    credentials: "include",
+    body: formData,
+    headers: {
+      "Accept-Language": Setting.getAcceptLanguage(),
+    },
+  }).then(res => res.json());
+}
+
+export function getMfaPushChallenge(id: string) {
+  return fetch(`${Setting.ServerUrl}/api/mfa/push/challenge?id=${encodeURIComponent(id)}`, {
+    method: "GET",
+    credentials: "include",
+    headers: {
+      "Accept-Language": Setting.getAcceptLanguage(),
+    },
+  }).then(res => res.json());
+}
+
+export function answerMfaPushChallenge(id: string, approve: boolean) {
+  return fetch(`${Setting.ServerUrl}/api/mfa/push/answer?id=${encodeURIComponent(id)}&approve=${approve}`, {
+    method: "POST",
+    credentials: "include",
+    headers: {
+      "Accept-Language": Setting.getAcceptLanguage(),
+    },
+  }).then(res => res.json());
+}
+
+export function getStepUpMethods(clientId: string) {
+  return fetch(`${Setting.ServerUrl}/api/mfa/step-up/methods?clientId=${encodeURIComponent(clientId)}`, {
+    method: "GET",
+    credentials: "include",
+    headers: {
+      "Accept-Language": Setting.getAcceptLanguage(),
+    },
+  }).then(res => res.json());
+}
+
+export function sendStepUpCode(clientId: string, mfaType: string) {
+  const formData = new FormData();
+  formData.append("clientId", clientId);
+  formData.append("mfaType", mfaType);
+  return fetch(`${Setting.ServerUrl}/api/mfa/step-up/send-code`, {
+    method: "POST",
+    credentials: "include",
+    body: formData,
+    headers: {
+      "Accept-Language": Setting.getAcceptLanguage(),
+    },
+  }).then(res => res.json());
+}
+
+export function verifyStepUp(values: {clientId: string; mfaType: string; passcode: string; action?: string}) {
+  const formData = new FormData();
+  formData.append("clientId", values.clientId);
+  formData.append("mfaType", values.mfaType);
+  formData.append(values.mfaType === "recovery" ? "recoveryCode" : "passcode", values.passcode);
+  formData.append("action", values.action ?? "");
+  return fetch(`${Setting.ServerUrl}/api/mfa/step-up/verify`, {
+    method: "POST",
+    credentials: "include",
+    body: formData,
+    headers: {
+      "Accept-Language": Setting.getAcceptLanguage(),
+    },
+  }).then(res => res.json());
 }

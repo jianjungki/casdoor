@@ -15,18 +15,23 @@
 package controllers
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/beego/beego/v2/core/utils/pagination"
 	"github.com/casdoor/casdoor/conf"
+	"github.com/casdoor/casdoor/ee"
 	"github.com/casdoor/casdoor/object"
 	"github.com/casdoor/casdoor/util"
+	"github.com/xorm-io/builder"
 )
 
 func (c *ApiController) getGroupAdminUser(owner string) (*object.User, bool) {
-	currentUser := c.getCurrentUser()
+	currentUser := c.GetCurrentUser()
 	if c.IsAdmin() || currentUser == nil || owner == "" || currentUser.Owner != owner {
 		return currentUser, false
 	}
@@ -129,15 +134,21 @@ func getGroupAdminNewUser(requested *object.User) *object.User {
 // @Title GetGlobalUsers
 // @Tag User API
 // @Description get global users
+// @Param   status    query    string  false       "enabled for the users who can sign in, disabled for the forbidden or deleted ones, empty for all"
 // @Success 200 {array} object.User The Response object
 // @router /get-global-users [get]
 func (c *ApiController) GetGlobalUsers() {
+	if !c.RequireGlobalAdmin() {
+		return
+	}
+
 	limit := c.Ctx.Input.Query("pageSize")
 	page := c.Ctx.Input.Query("p")
 	field := c.Ctx.Input.Query("field")
 	value := c.Ctx.Input.Query("value")
 	sortField := c.Ctx.Input.Query("sortField")
 	sortOrder := c.Ctx.Input.Query("sortOrder")
+	status := c.Ctx.Input.Query("status")
 
 	if limit == "" || page == "" {
 		users, err := object.GetMaskedUsers(object.GetGlobalUsers())
@@ -146,17 +157,18 @@ func (c *ApiController) GetGlobalUsers() {
 			return
 		}
 
+		c.maskPersonalInfo(users...)
 		c.ResponseOk(users)
 	} else {
 		limit := util.ParseInt(limit)
-		count, err := object.GetGlobalUserCount(field, value)
+		count, err := object.GetGlobalUserCount(field, value, status)
 		if err != nil {
 			c.ResponseError(err.Error())
 			return
 		}
 
 		paginator := pagination.NewPaginator(c.Ctx.Request, limit, count)
-		users, err := object.GetPaginationGlobalUsers(paginator.Offset(), limit, field, value, sortField, sortOrder)
+		users, err := object.GetPaginationGlobalUsers(paginator.Offset(), limit, field, value, sortField, sortOrder, status)
 		if err != nil {
 			c.ResponseError(err.Error())
 			return
@@ -168,6 +180,7 @@ func (c *ApiController) GetGlobalUsers() {
 			return
 		}
 
+		c.maskPersonalInfo(users...)
 		c.ResponseOk(users, paginator.Nums())
 	}
 }
@@ -177,9 +190,15 @@ func (c *ApiController) GetGlobalUsers() {
 // @Tag User API
 // @Description
 // @Param   owner     query    string  true        "The owner of users"
+// @Param   status    query    string  false       "enabled for the users who can sign in, disabled for the forbidden or deleted ones, empty for all"
 // @Success 200 {array} object.User The Response object
 // @router /get-users [get]
 func (c *ApiController) GetUsers() {
+	if scope := c.getDelegatedScope(); scope != nil {
+		c.getDelegatedUsers(scope)
+		return
+	}
+
 	owner := c.Ctx.Input.Query("owner")
 	groupName := c.Ctx.Input.Query("groupName")
 	limit := c.Ctx.Input.Query("pageSize")
@@ -188,6 +207,7 @@ func (c *ApiController) GetUsers() {
 	value := c.Ctx.Input.Query("value")
 	sortField := c.Ctx.Input.Query("sortField")
 	sortOrder := c.Ctx.Input.Query("sortOrder")
+	status := c.Ctx.Input.Query("status")
 	currentUser := c.requireOrganizationAccess(owner)
 	if currentUser == nil && !c.IsAdmin() {
 		return
@@ -196,8 +216,6 @@ func (c *ApiController) GetUsers() {
 
 	if limit == "" || page == "" {
 		if isGroupAdmin {
-			var users []*object.User
-			var err error
 			if groupName != "" {
 				allowed, err := object.CanUserManageGroup(owner, currentUser.Name, groupName)
 				if err != nil {
@@ -208,10 +226,9 @@ func (c *ApiController) GetUsers() {
 					c.ResponseError(c.T("auth:Unauthorized operation"))
 					return
 				}
-				users, err = object.GetManagedUsers(owner, currentUser.Name, groupName)
-			} else {
-				users, err = object.GetManagedUsers(owner, currentUser.Name, "")
 			}
+
+			users, err := object.GetManagedUsers(owner, currentUser.Name, groupName, status)
 			if err != nil {
 				c.ResponseError(err.Error())
 				return
@@ -228,6 +245,7 @@ func (c *ApiController) GetUsers() {
 				return
 			}
 
+			c.maskPersonalInfo(users...)
 			c.ResponseOk(users)
 			return
 		}
@@ -238,6 +256,7 @@ func (c *ApiController) GetUsers() {
 				c.ResponseError(err.Error())
 				return
 			}
+			c.maskPersonalInfo(users...)
 			c.ResponseOk(users)
 			return
 		}
@@ -248,6 +267,7 @@ func (c *ApiController) GetUsers() {
 			return
 		}
 
+		c.maskPersonalInfo(users...)
 		c.ResponseOk(users)
 	} else {
 		limit := util.ParseInt(limit)
@@ -264,14 +284,14 @@ func (c *ApiController) GetUsers() {
 				}
 			}
 
-			count, err := object.GetManagedUserCount(owner, currentUser.Name, field, value, groupName)
+			count, err := object.GetManagedUserCount(owner, currentUser.Name, field, value, groupName, status)
 			if err != nil {
 				c.ResponseError(err.Error())
 				return
 			}
 
 			paginator := pagination.NewPaginator(c.Ctx.Request, limit, count)
-			users, err := object.GetPaginationManagedUsers(owner, currentUser.Name, paginator.Offset(), limit, field, value, sortField, sortOrder, groupName)
+			users, err := object.GetPaginationManagedUsers(owner, currentUser.Name, paginator.Offset(), limit, field, value, sortField, sortOrder, groupName, status)
 			if err != nil {
 				c.ResponseError(err.Error())
 				return
@@ -288,18 +308,19 @@ func (c *ApiController) GetUsers() {
 				return
 			}
 
+			c.maskPersonalInfo(users...)
 			c.ResponseOk(users, paginator.Nums())
 			return
 		}
 
-		count, err := object.GetUserCount(owner, field, value, groupName)
+		count, err := object.GetUserCount(owner, field, value, groupName, status)
 		if err != nil {
 			c.ResponseError(err.Error())
 			return
 		}
 
 		paginator := pagination.NewPaginator(c.Ctx.Request, limit, count)
-		users, err := object.GetPaginationUsers(owner, paginator.Offset(), limit, field, value, sortField, sortOrder, groupName)
+		users, err := object.GetPaginationUsers(owner, paginator.Offset(), limit, field, value, sortField, sortOrder, groupName, status)
 		if err != nil {
 			c.ResponseError(err.Error())
 			return
@@ -311,6 +332,7 @@ func (c *ApiController) GetUsers() {
 			return
 		}
 
+		c.maskPersonalInfo(users...)
 		c.ResponseOk(users, paginator.Nums())
 	}
 }
@@ -360,7 +382,11 @@ func (c *ApiController) GetUser() {
 		}
 	} else {
 		if owner == "" {
-			owner = util.GetOwnerFromId(id)
+			owner, _, err = util.GetOwnerAndNameFromIdWithError(id)
+			if err != nil {
+				c.ResponseError(err.Error())
+				return
+			}
 		}
 
 		switch {
@@ -380,6 +406,7 @@ func (c *ApiController) GetUser() {
 		return
 	}
 
+	isDelegatedAdmin := c.getDelegatedScope().CanManageUser(user)
 	var organization *object.Organization
 	if user != nil {
 		organization, err = object.GetOrganizationByUser(user)
@@ -401,7 +428,7 @@ func (c *ApiController) GetUser() {
 			}
 		}
 
-		if !organization.IsProfilePublic && !canManageUser {
+		if !organization.IsProfilePublic && !isDelegatedAdmin && !canManageUser {
 			requestUserId := c.GetSessionUsername()
 			var hasPermission bool
 			hasPermission, err = object.CheckUserPermission(requestUserId, user.GetId(), true, c.GetAcceptLanguage())
@@ -422,13 +449,13 @@ func (c *ApiController) GetUser() {
 		return
 	}
 
-	isAdmin := c.IsAdminOf(user)
+	isAdmin := c.IsAdminOf(user) || isDelegatedAdmin
 	canManageUser, err := c.canGroupAdminManageUser(user)
 	if err != nil {
 		c.ResponseError(err.Error())
 		return
 	}
-	isAdminOrSelf := c.IsAdminOrSelf(user) || canManageUser
+	isAdminOrSelf := c.IsAdminOrSelf(user) || isDelegatedAdmin || canManageUser
 	user, err = object.GetMaskedUser(user, isAdminOrSelf)
 	if err != nil {
 		c.ResponseError(err.Error())
@@ -444,6 +471,7 @@ func (c *ApiController) GetUser() {
 		user.CanManage = canManageUser
 	}
 
+	c.maskPersonalInfo(user)
 	c.ResponseOk(user)
 }
 
@@ -490,6 +518,11 @@ func (c *ApiController) UpdateUser() {
 			return
 		}
 
+		if !c.IsAdminOrSelf(userFromUserId) {
+			c.ResponseError(c.T("auth:Unauthorized operation"))
+			return
+		}
+
 		id = util.GetId(userFromUserId.Owner, userFromUserId.Name)
 	}
 
@@ -518,6 +551,26 @@ func (c *ApiController) UpdateUser() {
 		user = mergedUser
 	}
 
+	// a console form showing the masked phone, email and ID card sends them back unchanged
+	ee.RestoreMaskedPersonalInfo(&user, oldUser)
+
+	isDelegatedAdmin := false
+	if scope := c.getDelegatedScope(); scope != nil {
+		if c.isSessionUser(oldUser) {
+			// a delegated admin changes their own account like any user, the body must describe that account
+			if user.Owner != oldUser.Owner || user.Name != oldUser.Name {
+				c.ResponseError(c.T("auth:Unauthorized operation"))
+				return
+			}
+		} else {
+			if err = c.checkDelegatedUserUpdate(scope, oldUser, &user, columnsStr); err != nil {
+				c.ResponseError(err.Error())
+				return
+			}
+			isDelegatedAdmin = true
+		}
+	}
+
 	if oldUser.Owner == "built-in" && oldUser.Name == "admin" && (user.Owner != "built-in" || user.Name != "admin") {
 		c.ResponseError(c.T("auth:Unauthorized operation"))
 		return
@@ -538,6 +591,11 @@ func (c *ApiController) UpdateUser() {
 		return
 	}
 
+	if err = ee.CheckUserSod(oldUser, &user, c.GetAcceptLanguage()); err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+
 	if msg := object.CheckUpdateUser(oldUser, &user, c.GetAcceptLanguage()); msg != "" {
 		c.ResponseError(msg)
 		return
@@ -548,42 +606,103 @@ func (c *ApiController) UpdateUser() {
 		user.Name = strings.ToLower(user.Name)
 	}
 
-	columns := []string{}
-	if columnsStr != "" {
-		for _, col := range strings.Split(columnsStr, ",") {
-			columns = append(columns, util.CamelToSnakeCase(col))
-		}
-	}
-
 	isGroupAdmin, err := c.canGroupAdminManageUser(oldUser)
 	if err != nil {
 		c.ResponseError(err.Error())
 		return
 	}
-	if !c.IsAdminOrSelf(oldUser) && !isGroupAdmin {
+	if !c.IsAdminOrSelf(oldUser) && !isDelegatedAdmin && !isGroupAdmin {
 		c.ResponseError(c.T("auth:Unauthorized operation"))
 		return
 	}
 
-	isAdmin := c.IsAdmin() || isGroupAdmin
+	isAdmin := c.IsAdmin() || isDelegatedAdmin || isGroupAdmin
 	allowDisplayNameEmpty := c.Ctx.Input.Query("allowEmpty") != ""
 	if pass, err := object.CheckPermissionForUpdateUser(oldUser, &user, isAdmin, allowDisplayNameEmpty, c.GetAcceptLanguage()); !pass {
 		c.ResponseError(err)
 		return
 	}
 
-	if isGroupAdmin && !c.IsAdmin() {
+	columns := []string{}
+	if columnsStr != "" {
+		for _, col := range strings.Split(columnsStr, ",") {
+			columns = append(columns, util.CamelToSnakeCase(col))
+		}
+		if !isAdmin {
+			columns = object.FilterUserSelfColumns(columns)
+			if len(columns) == 0 {
+				c.ResponseError(c.T("auth:Unauthorized operation"))
+				return
+			}
+		}
+	}
+
+	isPasswordChanged := false
+	// a password_type column means the caller writes an already hashed password as it is
+	if user.Password != "" && user.Password != "***" && user.Password != oldUser.Password && !util.InSlice(columns, "password_type") {
+		if (!isAdmin && oldUser.Tag != "guest-user") || oldUser.Ldap != "" {
+			c.ResponseError(c.T("user:Please use the set-password API to change the password"))
+			return
+		}
+
+		if strings.Contains(user.Password, " ") {
+			c.ResponseError(c.T("user:New password cannot contain blank space."))
+			return
+		}
+
+		organization, err := object.GetOrganizationByUser(oldUser)
+		if err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
+		if organization == nil {
+			c.ResponseError(fmt.Sprintf(c.T("auth:the organization: %s is not found"), oldUser.Owner))
+			return
+		}
+
+		if msg := object.CheckPasswordComplexityByOrg(organization, user.Password, c.GetAcceptLanguage(), user.Name); msg != "" {
+			c.ResponseError(msg)
+			return
+		}
+
+		msg, err := object.CheckPasswordReuse(oldUser, user.Password, organization, c.GetAcceptLanguage())
+		if err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
+		if msg != "" {
+			c.ResponseError(msg)
+			return
+		}
+
+		err = oldUser.AddPasswordHistory(organization)
+		if err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
+
+		user.UpdateUserPassword(organization)
+		user.LastChangePasswordTime = util.GetCurrentTime()
+		user.NeedUpdatePassword = isAdmin && user.NeedUpdatePassword && (util.InSlice(columns, "need_update_password") || !oldUser.NeedUpdatePassword)
+		if len(columns) == 0 {
+			columns = object.GetDefaultUserUpdateColumns(isAdmin)
+		}
+		columns = append(columns, "password", "password_salt", "password_type", "last_change_password_time", "need_update_password")
+		isPasswordChanged = true
+	}
+
+	if isGroupAdmin && !c.IsAdmin() && !isDelegatedAdmin {
 		effectiveNewGroups := user.Groups
 		if len(columns) > 0 && !util.InSlice(columns, "groups") {
 			effectiveNewGroups = oldUser.Groups
 		}
 
-		oldGroupAllowed, err := object.CanUserManageAllGroups(oldUser.Owner, c.getCurrentUser().Name, oldUser.Groups)
+		oldGroupAllowed, err := object.CanUserManageAllGroups(oldUser.Owner, c.GetCurrentUser().Name, oldUser.Groups)
 		if err != nil {
 			c.ResponseError(err.Error())
 			return
 		}
-		newGroupAllowed, err := object.CanUserManageAllGroups(oldUser.Owner, c.getCurrentUser().Name, effectiveNewGroups)
+		newGroupAllowed, err := object.CanUserManageAllGroups(oldUser.Owner, c.GetCurrentUser().Name, effectiveNewGroups)
 		if err != nil {
 			c.ResponseError(err.Error())
 			return
@@ -598,10 +717,28 @@ func (c *ApiController) UpdateUser() {
 		columns = allowedColumns
 	}
 
-	affected, err := object.UpdateUser(id, &user, columns, isAdmin)
+	// a delegated admin writes the admin columns but, unlike an admin, can't list the accounts merged into the user
+	if isDelegatedAdmin && len(columns) == 0 {
+		columns = object.GetDefaultUserUpdateColumns(true)
+	}
+	affected, err := object.UpdateUser(id, &user, columns, isAdmin && !isDelegatedAdmin)
 	if err != nil {
 		c.ResponseError(err.Error())
 		return
+	}
+
+	if affected && isPasswordChanged && oldUser.Tag != "guest-user" {
+		_, err = object.ExpireTokenByUser(oldUser.Owner, oldUser.Name)
+		if err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
+
+		err = object.DeleteOtherUserSessions(oldUser.Owner, oldUser.Name, c.getKeptSessionId(oldUser))
+		if err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
 	}
 
 	if affected {
@@ -612,7 +749,7 @@ func (c *ApiController) UpdateUser() {
 		}
 	}
 
-	c.Data["json"] = wrapActionResponse(affected)
+	c.Data["json"] = WrapActionResponse(affected)
 	c.ServeJSON()
 }
 
@@ -636,6 +773,13 @@ func (c *ApiController) AddUser() {
 		return
 	}
 
+	if scope := c.getDelegatedScope(); scope != nil {
+		if err = c.checkDelegatedUserAdd(scope, &user); err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
+	}
+
 	emptyUser := object.User{}
 	msg := object.CheckUpdateUser(&emptyUser, &user, c.GetAcceptLanguage())
 	if msg != "" {
@@ -648,13 +792,13 @@ func (c *ApiController) AddUser() {
 		user.RegisterType = "Add User"
 	}
 	if user.RegisterSource == "" {
-		currentUser := c.getCurrentUser()
+		currentUser := c.GetCurrentUser()
 		if currentUser != nil {
 			user.RegisterSource = currentUser.GetId()
 		}
 	}
 	if user.Owner == "" {
-		currentUser := c.getCurrentUser()
+		currentUser := c.GetCurrentUser()
 		if currentUser != nil {
 			user.Owner = currentUser.Owner
 		}
@@ -677,7 +821,7 @@ func (c *ApiController) AddUser() {
 		return
 	}
 
-	c.Data["json"] = wrapActionResponse(object.AddUser(&user, c.GetAcceptLanguage()))
+	c.Data["json"] = WrapActionResponse(object.AddUser(&user, c.GetAcceptLanguage()))
 	c.ServeJSON()
 }
 
@@ -701,6 +845,21 @@ func (c *ApiController) DeleteUser() {
 		return
 	}
 
+	delegatedAdmin := false
+	if scope := c.getDelegatedScope(); scope != nil {
+		storedUser, err := object.GetUser(util.GetId(user.Owner, user.Name))
+		if err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
+		if !scope.CanManageUser(storedUser) {
+			c.ResponseError(c.T("auth:Unauthorized operation"))
+			return
+		}
+		user = *storedUser
+		delegatedAdmin = true
+	}
+
 	targetUser, err := object.GetUser(user.GetId())
 	if err != nil {
 		c.ResponseError(err.Error())
@@ -716,12 +875,12 @@ func (c *ApiController) DeleteUser() {
 		c.ResponseError(err.Error())
 		return
 	}
-	if !c.IsAdminOrSelf(targetUser) && !canManageUser {
+	if !c.IsAdminOrSelf(targetUser) && !delegatedAdmin && !canManageUser {
 		c.ResponseError(c.T("auth:Unauthorized operation"))
 		return
 	}
 
-	c.Data["json"] = wrapActionResponse(object.DeleteUser(&user))
+	c.Data["json"] = WrapActionResponse(object.DeleteUser(targetUser))
 	c.ServeJSON()
 }
 
@@ -735,11 +894,21 @@ func (c *ApiController) DeleteUser() {
 // @router /get-email-and-phone [get]
 func (c *ApiController) GetEmailAndPhone() {
 	organization := c.Ctx.Request.Form.Get("organization")
-	username := c.Ctx.Request.Form.Get("username")
+	// object.GetUserByFields() looks the user up after trimming the input, lowering
+	// the email and converting an E.164 phone to its national number, so the same
+	// normalization is needed below. Otherwise an input like "Abc@abc.com" finds the
+	// user but matches none of the cases, and the response carries neither a content
+	// type nor a destination to send the verification code to.
+	username := strings.TrimSpace(c.Ctx.Request.Form.Get("username"))
 
 	enableErrorMask2 := conf.GetConfigBool("enableErrorMask2")
 	if enableErrorMask2 {
 		c.ResponseError("Error")
+		return
+	}
+
+	if username == "" {
+		c.ResponseError(c.T("check:Empty username."))
 		return
 	}
 
@@ -762,12 +931,6 @@ func (c *ApiController) GetEmailAndPhone() {
 
 	respUser := object.User{Name: user.Name}
 	var contentType string
-	// object.GetUserByFields() looks the user up after trimming the input, lowering
-	// the email and converting an E.164 phone to its national number, so the same
-	// normalization is needed here. Otherwise an input like "Abc@abc.com" finds the
-	// user but matches none of the cases below, and the response carries neither a
-	// content type nor a destination to send the verification code to.
-	username = strings.TrimSpace(username)
 	nationalPhone, _ := util.ParseE164Phone(username)
 	switch {
 	case user.Email != "" && strings.EqualFold(username, user.Email):
@@ -854,19 +1017,29 @@ func (c *ApiController) SetPassword() {
 		return
 	}
 
+	scope := c.getDelegatedScope()
+	isDelegatedAdmin := code == "" && scope.CanManageUser(user) && scope.Can(ee.DelegatedActionPasswords)
 	requestUserId := c.GetSessionUsername()
 	if requestUserId == "" && code == "" {
 		c.ResponseError(c.T("general:Please login first"), "Please login first")
 		return
 	} else if code == "" {
-		hasPermission, err := object.CheckUserPermission(requestUserId, userId, true, c.GetAcceptLanguage())
-		if !hasPermission {
-			c.ResponseError(err.Error())
-			return
+		if !isDelegatedAdmin {
+			hasPermission, err := object.CheckUserPermission(requestUserId, userId, true, c.GetAcceptLanguage())
+			if !hasPermission {
+				c.ResponseError(err.Error())
+				return
+			}
 		}
 	} else {
 		if code != c.GetSession("verifiedCode") {
-			c.ResponseError(c.T("general:Missing parameter"))
+			// the same form sent again after the code was used, e.g. a retry on a flaky network,
+			// has already set this password, so answer it the same way as the first time
+			if c.GetSession("passwordResetDigest") == util.GetHmacSha256(code, userId+"/"+newPassword) {
+				c.ResponseOk()
+				return
+			}
+			c.ResponseError(c.T("general:The verification code has expired or has already been used, please get a new code"))
 			return
 		}
 		if userId != c.GetSession("verifiedUserId") {
@@ -894,9 +1067,9 @@ func (c *ApiController) SetPassword() {
 		}
 	}
 
-	isAdmin := c.IsAdmin()
+	isAdmin := c.IsAdmin() || isDelegatedAdmin
 	if isAdmin {
-		if oldPassword != "" {
+		if oldPassword != "" && requestUserId == userId {
 			err = object.CheckPassword(targetUser, oldPassword, c.GetAcceptLanguage())
 			if err != nil {
 				c.ResponseError(err.Error())
@@ -983,6 +1156,83 @@ func (c *ApiController) SetPassword() {
 		return
 	}
 
+	_, err = object.ExpireTokenByUser(targetUser.Owner, targetUser.Name)
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+
+	err = object.DeleteOtherUserSessions(targetUser.Owner, targetUser.Name, c.getKeptSessionId(targetUser))
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+
+	if code != "" {
+		c.SetSession("passwordResetDigest", util.GetHmacSha256(code, userId+"/"+newPassword))
+	}
+
+	c.ResponseOk()
+}
+
+// getKeptSessionId returns the current session id when users change their own password, so that
+// only that session survives the change, an admin changing someone else's password ends all of them
+func (c *ApiController) getKeptSessionId(user *object.User) string {
+	if c.GetSessionUsername() != user.GetId() {
+		return ""
+	}
+
+	return c.Ctx.Input.CruSession.SessionID(context.Background())
+}
+
+// GetInitAdminStatus
+// @Title GetInitAdminStatus
+// @Tag Account API
+// @Description whether built-in/admin is waiting for its first password on the welcome page
+// @Success 200 {object} controllers.Response The Response object
+// @router /get-init-admin-status [get]
+func (c *ApiController) GetInitAdminStatus() {
+	isPending, err := object.IsInitAdminPending()
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+
+	c.ResponseOk(isPending)
+}
+
+// InitAdminPassword
+// @Title InitAdminPassword
+// @Tag Account API
+// @Description set the first password of built-in/admin on the welcome page
+// @Param   password     formData    string  true        "The password"
+// @Success 200 {object} controllers.Response The Response object
+// @router /init-admin-password [post]
+func (c *ApiController) InitAdminPassword() {
+	password := c.Ctx.Request.Form.Get("password")
+
+	organization, err := object.GetOrganization(util.GetId("admin", "built-in"))
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+	if organization != nil && organization.PasswordObfuscatorType != "" && organization.PasswordObfuscatorType != "Plain" {
+		deobfuscatedPassword, deobfuscateErr := util.GetUnobfuscatedPassword(organization.PasswordObfuscatorType, organization.PasswordObfuscatorKey, password)
+		if deobfuscateErr == nil {
+			password = deobfuscatedPassword
+		}
+	}
+
+	isSet, err := object.SetInitAdminPassword(password, c.GetAcceptLanguage())
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+	if !isSet {
+		c.ResponseError(c.T("auth:Unauthorized operation"))
+		return
+	}
+
 	c.ResponseOk()
 }
 
@@ -1027,12 +1277,23 @@ func (c *ApiController) GetSortedUsers() {
 	sorter := c.Ctx.Input.Query("sorter")
 	limit := util.ParseInt(c.Ctx.Input.Query("limit"))
 
-	users, err := object.GetMaskedUsers(object.GetSortedUsers(owner, sorter, limit))
+	var users []*object.User
+	var err error
+	if scope := c.getDelegatedScope(); scope != nil {
+		if !util.FilterSQLIdentifier(sorter) {
+			c.ResponseError(fmt.Sprintf("invalid sorter field: %s", sorter))
+			return
+		}
+		users, err = object.GetMaskedUsers(scope.GetScopedUsers(0, limit, "", "", sorter, "descend", "", nil))
+	} else {
+		users, err = object.GetMaskedUsers(object.GetSortedUsers(owner, sorter, limit))
+	}
 	if err != nil {
 		c.ResponseError(err.Error())
 		return
 	}
 
+	c.maskPersonalInfo(users...)
 	c.ResponseOk(users)
 }
 
@@ -1054,13 +1315,20 @@ func (c *ApiController) GetUserCount() {
 
 	var count int64
 	var err error
-	currentUser, isGroupAdmin := c.getGroupAdminUser(owner)
-	if isGroupAdmin && isOnline == "" {
-		count, err = object.GetManagedUserCount(owner, currentUser.Name, "", "", "")
-	} else if isGroupAdmin {
-		count, err = object.GetManagedOnlineUserCount(owner, currentUser.Name, util.ParseInt(isOnline))
+	if scope := c.getDelegatedScope(); scope != nil {
+		var cond builder.Cond
+		if isOnline != "" {
+			cond = builder.Eq{"is_online": util.ParseInt(isOnline)}
+		}
+		count, err = scope.GetScopedUserCount("", "", "", cond)
+	} else if currentUser, isGroupAdmin := c.getGroupAdminUser(owner); isGroupAdmin {
+		if isOnline == "" {
+			count, err = object.GetManagedUserCount(owner, currentUser.Name, "", "", "", "")
+		} else {
+			count, err = object.GetManagedOnlineUserCount(owner, currentUser.Name, util.ParseInt(isOnline))
+		}
 	} else if isOnline == "" {
-		count, err = object.GetUserCount(owner, "", "", "")
+		count, err = object.GetUserCount(owner, "", "", "", "")
 	} else {
 		count, err = object.GetOnlineUserCount(owner, util.ParseInt(isOnline))
 	}
@@ -1090,8 +1358,24 @@ func (c *ApiController) RemoveUserFromGroup() {
 		c.ResponseError(fmt.Sprintf(c.T("auth:The organization: %s does not exist"), owner))
 		return
 	}
-	item := object.GetAccountItemByName("Groups", organization)
-	canManageAnyUser := c.IsAdmin()
+
+	isDelegatedAdmin := false
+	if scope := c.getDelegatedScope(); scope != nil {
+		user, err := object.GetUser(util.GetId(owner, name))
+		if err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
+		groupId := util.GetId(owner, groupName)
+		if user == nil || !scope.CanManageUser(user) || !scope.HasGroup(groupId) || !scope.CheckGroupChange(user.Groups, util.DeleteVal(append([]string{}, user.Groups...), groupId)) {
+			c.ResponseError(c.T("enterprise:A delegated admin can only put users in the groups they administer"))
+			return
+		}
+		isDelegatedAdmin = true
+	}
+
+	item := object.GetAccountItemForUpdate("Groups", organization)
+	canManageAnyUser := c.IsAdmin() || isDelegatedAdmin
 	if !canManageAnyUser {
 		targetUser, err := object.GetUser(util.GetId(owner, name))
 		if err != nil {
@@ -1171,7 +1455,7 @@ func (c *ApiController) ImpersonateUser() {
 		c.ResponseError(err.Error())
 		return
 	}
-	c.Ctx.SetCookie("impersonateUser", username, 0, "/")
+	c.Ctx.SetCookie("impersonateUser", url.QueryEscape(username), 0, "/")
 	c.ResponseOk()
 }
 
@@ -1204,6 +1488,7 @@ func (c *ApiController) ExitImpersonateUser() {
 // @Param   owner     query    string  false  "The owner of the user (optional, defaults to logged-in user)"
 // @Param   name      query    string  false  "The name of the user (optional, defaults to logged-in user)"
 // @Param   provider  query    string  false  "The name of the ID Verification provider (optional, auto-selected if not provided)"
+// @Param   returnUrl query    string  false  "Where a check on the service's own page sends the user back to, on this site"
 // @Success 200 {object} controllers.Response The Response object
 // @router /verify-identification [post]
 func (c *ApiController) VerifyIdentification() {
@@ -1224,19 +1509,17 @@ func (c *ApiController) VerifyIdentification() {
 			c.ResponseError(err.Error())
 			return
 		}
-	} else {
-		// If user is specified, check if current user has permission to verify other users
-		// Only admins can verify other users
-		loggedInUser := c.GetSessionUsername()
-		if loggedInUser != util.GetId(owner, name) && !c.IsAdmin() {
-			c.ResponseError(c.T("auth:Unauthorized operation"))
-			return
-		}
 	}
 
 	user, err := object.GetUser(util.GetId(owner, name))
 	if err != nil {
 		c.ResponseError(err.Error())
+		return
+	}
+
+	// only the user and the admins of the user's organization can verify the user
+	if c.GetSessionUsername() != util.GetId(owner, name) && (user == nil || !c.IsAdminOf(user)) {
+		c.ResponseError(c.T("auth:Unauthorized operation"))
 		return
 	}
 
@@ -1255,10 +1538,17 @@ func (c *ApiController) VerifyIdentification() {
 		return
 	}
 
+	returnUrl := c.Ctx.Input.Query("returnUrl")
+	if returnUrl != "" && !isSameSiteUrl(returnUrl, c.Ctx.Request) {
+		c.ResponseError(c.T("user:The return URL must be on this site"))
+		return
+	}
+
 	var provider *object.Provider
+	var application *object.Application
 	// If provider not specified, find suitable IDV provider from user's application
 	if providerName == "" {
-		application, err := object.GetApplicationByUser(user)
+		application, err = object.GetApplicationByUser(user)
 		if err != nil {
 			c.ResponseError(err.Error())
 			return
@@ -1269,18 +1559,26 @@ func (c *ApiController) VerifyIdentification() {
 			return
 		}
 
-		// Find IDV provider from application
-		idvProvider, err := object.GetIdvProviderByApplication(util.GetId(application.Owner, application.Name), "false", c.GetAcceptLanguage())
+		provider, err = object.GetApplicationIdvProvider(application, user)
 		if err != nil {
 			c.ResponseError(err.Error())
 			return
 		}
 
-		if idvProvider == nil {
-			c.ResponseError(c.T("provider:No ID Verification provider configured"))
+		// install the plugin for the user's ID and have the administrators fill in its keys
+		if provider == nil {
+			var installed bool
+			provider, installed, err = object.InstallIdvProvider(application, user, c.Ctx.Request.Host, c.GetAcceptLanguage())
+			unavailable := &object.IdvUnavailableError{IntegrationId: object.GetSuggestedIdvIntegration(user), Installed: installed}
+			if err != nil {
+				unavailable.Cause = err.Error()
+			} else {
+				unavailable.Provider = provider.GetId()
+				unavailable.Cause = "the provider has no keys yet"
+			}
+			c.responseIdvUnavailable(application, user, unavailable, c.T("user:ID verification is not set up yet, the administrators have been notified"))
 			return
 		}
-		provider = idvProvider
 	} else {
 		provider, err = object.GetProvider(providerName)
 		if err != nil {
@@ -1297,18 +1595,52 @@ func (c *ApiController) VerifyIdentification() {
 			c.ResponseError(c.T("provider:Provider is not an ID Verification provider"))
 			return
 		}
+
+		if !isProviderVisibleToUser(provider, user) {
+			c.ResponseError(c.T("auth:Unauthorized operation"))
+			return
+		}
 	}
 
-	idvProvider := object.GetIdvProviderFromProvider(provider)
-	if idvProvider == nil {
-		c.ResponseError(c.T("provider:Failed to initialize ID Verification provider"))
-		return
-	}
+	var verified bool
+	if provider.Type == object.ProviderTypePlugin {
+		var outcome *object.IdvOutcome
+		var reason string
+		if provider.ClientSecret == "" {
+			err = fmt.Errorf("the provider has no keys yet")
+		} else {
+			outcome, reason, err = object.VerifyUserIdentityWithPlugin(user, provider, returnUrl)
+		}
+		if err != nil {
+			unavailable := &object.IdvUnavailableError{Provider: provider.GetId(), IntegrationId: provider.SubType, Cause: err.Error()}
+			c.responseIdvUnavailable(application, user, unavailable, c.T("user:ID verification is not available now, the administrators have been notified"))
+			return
+		}
+		if outcome == nil {
+			if reason != "" {
+				c.ResponseError(c.T("user:Identity verification failed") + ": " + reason)
+			} else {
+				c.ResponseError(c.T("user:Identity verification failed"))
+			}
+			return
+		}
+		if outcome.Status != "verified" {
+			c.ResponseOk("", outcome)
+			return
+		}
+		verified = true
+	} else {
+		idvProvider := object.GetIdvProviderFromProvider(provider)
+		if idvProvider == nil {
+			c.ResponseError(c.T("provider:Failed to initialize ID Verification provider"))
+			return
+		}
 
-	verified, err := idvProvider.VerifyIdentity(user.IdCardType, user.IdCard, user.RealName)
-	if err != nil {
-		c.ResponseError(err.Error())
-		return
+		verified, err = idvProvider.VerifyIdentity(user.IdCardType, user.IdCard, user.RealName)
+		if err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
 	}
 
 	if !verified {
@@ -1324,5 +1656,37 @@ func (c *ApiController) VerifyIdentification() {
 		return
 	}
 
-	c.ResponseOk(user.RealName)
+	c.ResponseOk(user.RealName, &object.IdvOutcome{Status: "verified"})
+}
+
+const idvUnavailableCode = "idv-unavailable"
+
+// responseIdvUnavailable tells the administrators by email, and an administrator who is verifying right away, which
+// provider to finish
+func (c *ApiController) responseIdvUnavailable(application *object.Application, user *object.User, unavailable *object.IdvUnavailableError, msg string) {
+	organization := user.Owner
+	if application != nil {
+		organization = application.Organization
+	}
+	object.NotifyIdvAdmins(organization, user, unavailable, c.Ctx.Request.Host, c.GetAcceptLanguage())
+	if !c.IsAdminOf(user) {
+		unavailable = &object.IdvUnavailableError{IntegrationId: unavailable.IntegrationId, Installed: unavailable.Installed}
+	}
+	c.ResponseErrorWithCode(idvUnavailableCode, msg, unavailable)
+}
+
+func isSameSiteUrl(rawUrl string, request *http.Request) bool {
+	u, err := url.Parse(rawUrl)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return false
+	}
+	host := request.Host
+	if origin := request.Header.Get("Origin"); origin != "" {
+		originUrl, err := url.Parse(origin)
+		if err != nil {
+			return false
+		}
+		host = originUrl.Host
+	}
+	return strings.EqualFold(u.Host, host)
 }

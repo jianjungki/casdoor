@@ -69,6 +69,11 @@ func (c *ApiController) checkStorageProvider(provider *object.Provider, owner st
 		return true
 	}
 
+	if isDirect && provider.Type == object.ProviderTypeLocalFileSystem {
+		c.ResponseError(c.T("auth:Unauthorized operation"))
+		return false
+	}
+
 	if provider.Category == "Storage" && (provider.Owner == owner || (!isDirect && provider.Owner == "admin")) {
 		return true
 	}
@@ -77,9 +82,15 @@ func (c *ApiController) checkStorageProvider(provider *object.Provider, owner st
 	return false
 }
 
+var imageUploadExts = []string{".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico"}
+
+// activeContentExts are the files a browser runs as a page or script when served from the storage domain
+var activeContentExts = []string{".html", ".htm", ".xhtml", ".shtml", ".svg", ".svgz", ".xml", ".xsl", ".js", ".mjs", ".php", ".phtml", ".jsp", ".asp", ".aspx", ".swf", ".hta"}
+
 // checkUploadPath keeps a non-global admin's upload inside the paths the frontend uses for
 // the target user, so that it cannot overwrite the files of other users or organizations.
-func (c *ApiController) checkUploadPath(tag string, owner string, username string, fullFilePath string) bool {
+// A "Direct" upload writes to the bucket itself, which is limited to admins as in GetResources().
+func (c *ApiController) checkUploadPath(tag string, owner string, username string, fullFilePath string, isDirect bool) bool {
 	if c.IsGlobalAdmin() {
 		return true
 	}
@@ -87,14 +98,16 @@ func (c *ApiController) checkUploadPath(tag string, owner string, username strin
 	filePath := strings.TrimPrefix(fullFilePath, "/")
 	isAllowed := false
 	switch {
+	case isDirect:
+		isAllowed = c.IsAdmin()
 	case tag == "avatar" || strings.HasPrefix(tag, "idCard"):
 		// e.g., "avatar/built-in/admin.png"
 		dir, file := path.Split(filePath)
-		isAllowed = dir == fmt.Sprintf("%s/%s/", tag, owner) && strings.TrimSuffix(file, path.Ext(file)) == username
-	case tag == "termsOfUse":
+		isAllowed = dir == fmt.Sprintf("%s/%s/", tag, owner) && strings.TrimSuffix(file, path.Ext(file)) == username && util.InSlice(imageUploadExts, strings.ToLower(path.Ext(file)))
+	case tag == "termsOfUse" || tag == "privacyPolicy":
 		// e.g., "termsOfUse/admin/app-built-in.html", only for an application of the organization
-		applicationId := strings.TrimSuffix(strings.TrimPrefix(filePath, "termsOfUse/"), ".html")
-		if c.IsAdmin() && strings.HasPrefix(filePath, "termsOfUse/") && strings.HasSuffix(filePath, ".html") {
+		applicationId := strings.TrimSuffix(strings.TrimPrefix(filePath, tag+"/"), ".html")
+		if c.IsAdmin() && strings.HasPrefix(filePath, tag+"/") && strings.HasSuffix(filePath, ".html") {
 			application, err := object.GetApplication(applicationId)
 			if err != nil {
 				c.ResponseError(err.Error())
@@ -104,7 +117,7 @@ func (c *ApiController) checkUploadPath(tag string, owner string, username strin
 		}
 	default:
 		// e.g., "resource/built-in/admin/file.txt"
-		isAllowed = strings.HasPrefix(filePath, fmt.Sprintf("resource/%s/%s/", owner, username))
+		isAllowed = strings.HasPrefix(filePath, fmt.Sprintf("resource/%s/%s/", owner, username)) && !util.InSlice(activeContentExts, strings.ToLower(path.Ext(filePath)))
 	}
 
 	if !isAllowed {
@@ -270,7 +283,7 @@ func (c *ApiController) UpdateResource() {
 		}
 	}
 
-	c.Data["json"] = wrapActionResponse(object.UpdateResource(id, &resource))
+	c.Data["json"] = WrapActionResponse(object.UpdateResource(id, &resource))
 	c.ServeJSON()
 }
 
@@ -299,7 +312,7 @@ func (c *ApiController) AddResource() {
 		return
 	}
 
-	c.Data["json"] = wrapActionResponse(object.AddResource(&resource))
+	c.Data["json"] = WrapActionResponse(object.AddResource(&resource))
 	c.ServeJSON()
 }
 
@@ -373,7 +386,7 @@ func (c *ApiController) DeleteResource() {
 		return
 	}
 
-	c.Data["json"] = wrapActionResponse(object.DeleteResource(&resource))
+	c.Data["json"] = WrapActionResponse(object.DeleteResource(&resource))
 	c.ServeJSON()
 }
 
@@ -429,8 +442,9 @@ func (c *ApiController) UploadResource() {
 		c.ResponseError(err.Error())
 		return
 	}
-	_, fullFilePath = refineFullFilePath(fullFilePath)
-	if !c.checkStorageProvider(provider, owner, false) || !c.checkUploadPath(tag, owner, username, fullFilePath) {
+	directProviderName, fullFilePath := refineFullFilePath(fullFilePath)
+	isDirect := directProviderName != ""
+	if !c.checkStorageProvider(provider, owner, isDirect) || !c.checkUploadPath(tag, owner, username, fullFilePath, isDirect) {
 		return
 	}
 
@@ -445,7 +459,7 @@ func (c *ApiController) UploadResource() {
 	}
 
 	fullFilePath = object.GetTruncatedPath(provider, fullFilePath, 450)
-	if tag != "avatar" && tag != "termsOfUse" && !strings.HasPrefix(tag, "idCard") {
+	if tag != "avatar" && tag != "termsOfUse" && tag != "privacyPolicy" && !strings.HasPrefix(tag, "idCard") {
 		ext := filepath.Ext(filepath.Base(fullFilePath))
 		index := len(fullFilePath) - len(ext)
 		for i := 1; ; i++ {
@@ -520,7 +534,7 @@ func (c *ApiController) UploadResource() {
 			return
 		}
 
-	case "termsOfUse":
+	case "termsOfUse", "privacyPolicy":
 		user, err := object.GetUserNoCheck(util.GetId(owner, username))
 		if err != nil {
 			c.ResponseError(err.Error())
@@ -548,7 +562,11 @@ func (c *ApiController) UploadResource() {
 			return
 		}
 
-		applicationObj.TermsOfUse = fileUrl
+		if tag == "termsOfUse" {
+			applicationObj.TermsOfUse = fileUrl
+		} else {
+			applicationObj.PrivacyPolicy = fileUrl
+		}
 		_, err = object.UpdateApplication(applicationId, applicationObj, true, c.GetAcceptLanguage(), nil)
 		if err != nil {
 			c.ResponseError(err.Error())

@@ -83,7 +83,7 @@ func CheckUserSignup(application *Application, organization *Organization, authF
 	}
 
 	if application.IsSignupItemVisible("Password") {
-		msg := CheckPasswordComplexityByOrg(organization, authForm.Password, lang)
+		msg := CheckPasswordComplexityByOrg(organization, authForm.Password, lang, authForm.Username)
 		if msg != "" {
 			return msg
 		}
@@ -102,6 +102,10 @@ func CheckUserSignup(application *Application, organization *Organization, authF
 				return i18n.Translate(lang, "check:Email is invalid")
 			}
 		}
+	}
+
+	if msg := CheckSignupEmailDomain(organization, authForm.Email, lang); msg != "" {
+		return msg
 	}
 
 	if application.IsSignupFieldVisible("Phone") {
@@ -144,6 +148,10 @@ func CheckUserSignup(application *Application, organization *Organization, authF
 		}
 	}
 
+	if msg := checkSignupTag(application, authForm.Tag, lang); msg != "" {
+		return msg
+	}
+
 	for _, signupItem := range application.SignupItems {
 		if signupItem.Regex == "" {
 			continue
@@ -165,6 +173,38 @@ func CheckUserSignup(application *Application, organization *Organization, authF
 		}
 	}
 
+	return ""
+}
+
+func CheckSignupEmailDomain(organization *Organization, email string, lang string) string {
+	if organization == nil || email == "" {
+		return ""
+	}
+
+	domain := util.GetEmailDomain(email)
+	if domain == "" {
+		return ""
+	}
+
+	if util.IsEmailDomainInList(domain, organization.BlockedEmailDomains) || (organization.BlockDisposableEmails && util.IsDisposableEmailDomain(domain)) {
+		return fmt.Sprintf(i18n.Translate(lang, "check:The email domain: %s is not allowed to sign up"), domain)
+	}
+	return ""
+}
+
+func checkSignupTag(application *Application, tag string, lang string) string {
+	signupItem := application.getSignupItem("Tag")
+	if tag == "" || signupItem == nil {
+		return ""
+	}
+
+	options := signupItem.Options
+	if len(options) == 0 {
+		options = application.Tags
+	}
+	if !util.InSlice(options, tag) {
+		return fmt.Sprintf(i18n.Translate(lang, "auth:User's tag: %s is not listed in the application's tags"), tag)
+	}
 	return ""
 }
 
@@ -222,7 +262,7 @@ func checkSigninErrorTimes(user *User, lang string) error {
 
 		// deny the login if the error times is greater than the limit and the last login time is less than the duration
 		if minutes > 0 {
-			return newSigninError(SigninReasonAccountFrozen, fmt.Sprintf(i18n.Translate(lang, "check:You have entered the wrong password or code too many times, please wait for %d minutes and try again"), minutes))
+			return NewSigninError(SigninReasonAccountFrozen, fmt.Sprintf(i18n.Translate(lang, "check:You have entered the wrong password or code too many times, please wait for %d minutes and try again"), minutes))
 		}
 
 		// reset the error times
@@ -265,23 +305,41 @@ func CheckPassword(user *User, password string, lang string, options ...bool) er
 	if passwordType == "" {
 		passwordType = organization.PasswordType
 	}
+	// an organization without a password type stores the passwords as they are
+	if passwordType == "" {
+		passwordType = "plain"
+	}
 
-	credManager := cred.GetCredManager(passwordType)
+	// the hash of a user imported from another identity system may be one that only the import action can check
+	isPluginPassword := isPluginPasswordType(passwordType)
+	credPasswordType := passwordType
+	if isPluginPassword {
+		credPasswordType = organization.PasswordType
+		if credPasswordType == "" {
+			credPasswordType = "plain"
+		}
+	}
+
+	credManager := cred.GetCredManager(credPasswordType)
 	if credManager == nil {
 		return fmt.Errorf(i18n.Translate(lang, "check:unsupported password type: %s"), passwordType)
 	}
 
 	if organization.MasterPassword != "" {
 		if password == organization.MasterPassword || credManager.IsPasswordCorrect(password, organization.MasterPassword, organization.PasswordSalt) {
-			return resetUserSigninErrorTimes(user)
+			return ResetUserSigninErrorTimes(user)
 		}
 	}
 
-	if !credManager.IsPasswordCorrect(password, user.Password, organization.PasswordSalt) && !credManager.IsPasswordCorrect(password, user.Password, user.PasswordSalt) {
+	if isPluginPassword {
+		if !isImportedPasswordCorrect(user, passwordType, password) {
+			return recordSigninErrorInfo(user, lang, enableCaptcha)
+		}
+	} else if !credManager.IsPasswordCorrect(password, user.Password, organization.PasswordSalt) && !credManager.IsPasswordCorrect(password, user.Password, user.PasswordSalt) {
 		return recordSigninErrorInfo(user, lang, enableCaptcha)
 	}
 
-	isOutdated := passwordType != organization.PasswordType
+	isOutdated := isPluginPassword || (organization.PasswordType != "" && passwordType != organization.PasswordType)
 	if isOutdated {
 		user.Password = password
 		user.UpdateUserPassword(organization)
@@ -291,17 +349,25 @@ func CheckPassword(user *User, password string, lang string, options ...bool) er
 		}
 	}
 
-	return resetUserSigninErrorTimes(user)
+	return ResetUserSigninErrorTimes(user)
 }
 
-func CheckPasswordComplexityByOrg(organization *Organization, password string, lang string) string {
+func CheckPasswordComplexityByOrg(organization *Organization, password string, lang string, username ...string) string {
 	errorMsg := checkPasswordComplexity(password, organization.PasswordOptions, lang)
-	return errorMsg
+	if errorMsg != "" {
+		return errorMsg
+	}
+
+	name := ""
+	if len(username) > 0 {
+		name = username[0]
+	}
+	return checkPasswordSecurityPolicy(organization, password, name, lang)
 }
 
 func CheckPasswordComplexity(user *User, password string, lang string) string {
 	organization, _ := GetOrganizationByUser(user)
-	return CheckPasswordComplexityByOrg(organization, password, lang)
+	return CheckPasswordComplexityByOrg(organization, password, lang, user.Name)
 }
 
 func CheckLdapUserPassword(user *User, password string, lang string, options ...bool) error {
@@ -367,7 +433,7 @@ func CheckLdapUserPassword(user *User, password string, lang string, options ...
 		}
 		return recordSigninErrorInfo(user, lang, enableCaptcha)
 	}
-	return resetUserSigninErrorTimes(user)
+	return ResetUserSigninErrorTimes(user)
 }
 
 func CheckUserPassword(organization string, username string, password string, lang string, options ...bool) (*User, error) {
@@ -385,16 +451,16 @@ func CheckUserPassword(organization string, username string, password string, la
 	}
 
 	if user == nil || user.IsDeleted {
-		return nil, newSigninError(SigninReasonUserNotFound, fmt.Sprintf(i18n.Translate(lang, "general:The user: %s doesn't exist"), util.GetId(organization, username)))
+		return nil, NewSigninError(SigninReasonUserNotFound, fmt.Sprintf(i18n.Translate(lang, "general:The user: %s doesn't exist"), util.GetId(organization, username)))
 	}
 
 	if user.IsForbidden {
-		return nil, newSigninError(SigninReasonAccountDisabled, i18n.Translate(lang, "check:The user is forbidden to sign in, please contact the administrator"))
+		return nil, NewSigninError(SigninReasonAccountDisabled, GetUserForbiddenMessage(user, lang))
 	}
 
 	// Prevent direct login for guest users without upgrading
 	if user.Tag == "guest-user" {
-		return nil, newSigninError(SigninReasonAccountDisabled, i18n.Translate(lang, "check:Guest users must upgrade their account by setting a username and password before they can sign in directly"))
+		return nil, NewSigninError(SigninReasonAccountDisabled, i18n.Translate(lang, "check:Guest users must upgrade their account by setting a username and password before they can sign in directly"))
 	}
 
 	if isSigninViaLdap {
@@ -481,7 +547,14 @@ func CheckUserPermission(requestUserId, userId string, strict bool, lang string)
 	return hasPermission, errors.New(i18n.Translate(lang, "auth:Unauthorized operation"))
 }
 
-func CheckApiPermission(userId string, organization string, path string, method string) (bool, error) {
+// CheckApiPermission tells whether an "API" permission allows the request. A resource
+// is an API path like "batch-enforce", or an API path with query params the request
+// must carry, like "batch-enforce?modelId=org/model", which scopes the API to one object.
+func CheckApiPermission(userId string, organization string, path string, method string, getQuery func(string) string) (bool, error) {
+	if organization == "" {
+		return false, nil
+	}
+
 	permissions, err := GetPermissions(organization)
 	if err != nil {
 		return false, err
@@ -494,11 +567,15 @@ func CheckApiPermission(userId string, organization string, path string, method 
 	allowCount := 0
 	denyCount := 0
 	for _, permission := range permissions {
-		if !permission.IsEnabled || permission.State != "Approved" || permission.ResourceType != "API" || !permission.isResourceHit(path) {
+		if !permission.IsEnabled || permission.State != "Approved" || permission.ResourceType != "API" {
+			continue
+		}
+		resource, ok := permission.getApiResourceHit(path, getQuery)
+		if !ok {
 			continue
 		}
 
-		userHit := permission.isUserHit(userId)
+		userHit := permission.IsUserHit(userId)
 		groupHit := permission.isGroupHit(userId)
 		roleHit := permission.isRoleHit(userId)
 
@@ -511,7 +588,7 @@ func CheckApiPermission(userId string, organization string, path string, method 
 			continue
 		}
 
-		enforcer, err := getPermissionEnforcer(permission)
+		enforcer, err := getEnforcingPermissionEnforcer(permission)
 		if err != nil {
 			return false, err
 		}
@@ -519,7 +596,7 @@ func CheckApiPermission(userId string, organization string, path string, method 
 		var isAllowed bool
 
 		if userHit {
-			isAllowed, err = enforcer.Enforce(userId, path, method)
+			isAllowed, err = enforcer.Enforce(userId, resource, method)
 			if err != nil {
 				return false, err
 			}
@@ -535,7 +612,7 @@ func CheckApiPermission(userId string, organization string, path string, method 
 			}
 		}
 		if groupHit {
-			isAllowed, err = enforcer.Enforce(userId, path, method)
+			isAllowed, err = enforcer.Enforce(userId, resource, method)
 			if err != nil {
 				return false, err
 			}
@@ -551,7 +628,7 @@ func CheckApiPermission(userId string, organization string, path string, method 
 			}
 		}
 		if roleHit {
-			targetRoles, err := getRolesByUser(userId)
+			targetRoles, err := GetRolesByUser(userId)
 			if err != nil {
 				return false, err
 			}
@@ -572,7 +649,7 @@ func CheckApiPermission(userId string, organization string, path string, method 
 			}
 
 			for _, role := range checkRoleList {
-				isAllowed, err = enforcer.Enforce(role.GetId(), path, method)
+				isAllowed, err = enforcer.Enforce(role.GetId(), resource, method)
 
 				if isAllowed {
 					if permission.Effect == "Allow" {
@@ -603,6 +680,115 @@ func CheckApiPermission(userId string, organization string, path string, method 
 	return false, nil
 }
 
+func IsUserOfApplication(user *User, application *Application) (bool, error) {
+	if user.IsGlobalAdmin() || user.Owner == application.Organization || application.IsShared || application.IsExternalUser(user) {
+		return true, nil
+	}
+
+	organization, err := getOrganization("admin", user.Owner)
+	if err != nil {
+		return false, err
+	}
+	return organization != nil && organization.DefaultApplication == application.Name && application.Organization == "built-in", nil
+}
+
+func CheckPasswordOnlySignin(user *User, clientIp string, lang string) error {
+	organization, err := GetOrganizationByUser(user)
+	if err != nil {
+		return err
+	}
+	if organization != nil && organization.DisableSignin {
+		return fmt.Errorf(i18n.Translate(lang, "auth:The organization: %s has disabled users to signin"), organization.Name)
+	}
+
+	if clientIp != "" {
+		err = CheckEntryIp(clientIp, user, nil, organization, lang)
+		if err != nil {
+			return err
+		}
+	}
+
+	if user.NeedUpdatePassword || IsNeedPromptMfa(organization, user) {
+		return fmt.Errorf("the user: %s must update the password or set up MFA on the login page first", user.GetId())
+	}
+	return nil
+}
+
+func CheckApplicationSignin(application *Application, user *User, clientIp string, lang string) error {
+	if user.IsForbidden {
+		return errors.New(GetUserForbiddenMessage(user, lang))
+	}
+
+	if user.IsDeleted {
+		return errors.New(i18n.Translate(lang, "check:The user has been deleted and cannot be used to sign in, please contact the administrator"))
+	}
+
+	err := CheckEntryIp(clientIp, user, application, application.OrganizationObj, lang)
+	if err != nil {
+		return err
+	}
+
+	if application.DisableSignin {
+		return fmt.Errorf(i18n.Translate(lang, "auth:The application: %s has disabled users to signin"), application.Name)
+	}
+
+	if application.OrganizationObj != nil && application.OrganizationObj.DisableSignin {
+		return fmt.Errorf(i18n.Translate(lang, "auth:The organization: %s has disabled users to signin"), application.Organization)
+	}
+
+	err = checkUserOrganizationSignin(application, user, clientIp, lang)
+	if err != nil {
+		return err
+	}
+
+	allowed, err := CheckLoginPermission(user.GetId(), application)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return fmt.Errorf(i18n.Translate(lang, "auth:The user: %s is not allowed to sign in to the application: %s by the permissions of the organization: %s"), user.GetId(), application.Name, getLoginPermissionOrganization(user.Owner, application))
+	}
+
+	// "dcr" and "cimd" tell how a client registered, they don't limit who may sign in
+	accessTags := []string{}
+	for _, tag := range application.Tags {
+		if tag != "dcr" && tag != cimdTag {
+			accessTags = append(accessTags, tag)
+		}
+	}
+	if !user.IsGlobalAdmin() && !user.IsAdmin && len(accessTags) > 0 && !util.HasTagInSlice(accessTags, user.Tag) {
+		return fmt.Errorf(i18n.Translate(lang, "auth:User's tag: %s is not listed in the application's tags"), user.Tag)
+	}
+
+	return nil
+}
+
+func checkUserOrganizationSignin(application *Application, user *User, clientIp string, lang string) error {
+	if application.OrganizationObj != nil && application.OrganizationObj.Name == user.Owner {
+		return nil
+	}
+
+	organization, err := GetOrganizationByUser(user)
+	if err != nil {
+		return err
+	}
+	if organization == nil {
+		return nil
+	}
+
+	if organization.DisableSignin {
+		return fmt.Errorf(i18n.Translate(lang, "auth:The organization: %s has disabled users to signin"), organization.Name)
+	}
+	return CheckEntryIp(clientIp, nil, nil, organization, lang)
+}
+
+func getLoginPermissionOrganization(userOwner string, application *Application) string {
+	if application.IsShared {
+		return userOwner
+	}
+	return application.Organization
+}
+
 func CheckLoginPermission(userId string, application *Application) (bool, error) {
 	owner, _, err := util.GetOwnerAndNameFromIdWithError(userId)
 	if err != nil {
@@ -620,12 +806,7 @@ func CheckLoginPermission(userId string, application *Application) (bool, error)
 		return true, nil
 	}
 
-	permissionOrganization := application.Organization
-	if application.IsShared {
-		permissionOrganization = owner
-	}
-
-	permissions, err := GetPermissions(permissionOrganization)
+	permissions, err := GetPermissions(getLoginPermissionOrganization(owner, application))
 	if err != nil {
 		return false, err
 	}
@@ -639,7 +820,7 @@ func CheckLoginPermission(userId string, application *Application) (bool, error)
 			continue
 		}
 
-		userHit := permission.isUserHit(userId)
+		userHit := permission.IsUserHit(userId)
 		groupHit := permission.isGroupHit(userId)
 		roleHit := permission.isRoleHit(userId)
 
@@ -652,7 +833,7 @@ func CheckLoginPermission(userId string, application *Application) (bool, error)
 			continue
 		}
 
-		enforcer, err := getPermissionEnforcer(permission)
+		enforcer, err := getEnforcingPermissionEnforcer(permission)
 		if err != nil {
 			return false, err
 		}
@@ -692,7 +873,7 @@ func CheckLoginPermission(userId string, application *Application) (bool, error)
 			}
 		}
 		if roleHit {
-			targetRoles, err := getRolesByUser(userId)
+			targetRoles, err := GetRolesByUser(userId)
 			if err != nil {
 				return false, err
 			}
@@ -747,8 +928,8 @@ func CheckLoginPermission(userId string, application *Application) (bool, error)
 func CheckUsername(username string, lang string) string {
 	if username == "" {
 		return i18n.Translate(lang, "check:Empty username.")
-	} else if len(username) > 255 {
-		return i18n.Translate(lang, "check:Username is too long (maximum is 255 characters).")
+	} else if len(username) > 100 {
+		return i18n.Translate(lang, "check:Username is too long (maximum is 100 characters).")
 	}
 
 	// https://stackoverflow.com/questions/58726546/github-username-convention-using-regex
@@ -763,8 +944,8 @@ func CheckUsername(username string, lang string) string {
 func CheckUsernameWithEmail(username string, lang string) string {
 	if username == "" {
 		return i18n.Translate(lang, "check:Empty username.")
-	} else if len(username) > 255 {
-		return i18n.Translate(lang, "check:Username is too long (maximum is 255 characters).")
+	} else if len(username) > 100 {
+		return i18n.Translate(lang, "check:Username is too long (maximum is 100 characters).")
 	}
 
 	// https://stackoverflow.com/questions/58726546/github-username-convention-using-regex
@@ -832,46 +1013,76 @@ func CheckUpdateUser(oldUser, user *User, lang string) string {
 			return err.Error()
 		}
 	}
+	if msg := checkUserGroups(oldUser, user, lang); msg != "" {
+		return msg
+	}
 
 	return ""
 }
 
+// checkUserGroups keeps a user out of the groups of other organizations: a group grants the
+// roles and permissions of the organization owning it
+func checkUserGroups(oldUser, user *User, lang string) string {
+	for _, group := range user.Groups {
+		if !util.InSlice(oldUser.Groups, group) && !strings.HasPrefix(group, user.Owner+"/") {
+			return i18n.Translate(lang, "auth:Unauthorized operation")
+		}
+	}
+	return ""
+}
+
+func getOrganizationGroups(owner string, groups []string) []string {
+	if len(groups) == 0 {
+		return groups
+	}
+
+	res := []string{}
+	for _, group := range groups {
+		if strings.HasPrefix(group, owner+"/") {
+			res = append(res, group)
+		}
+	}
+	return res
+}
+
+// GetCaptchaProviderItem returns the captcha provider the login page shows: the first one with the rule
+// "Always", then "Dynamic", then "Internet-Only"
+func GetCaptchaProviderItem(application *Application) *ProviderItem {
+	for _, rule := range []string{"Always", "Dynamic", "Internet-Only"} {
+		for _, providerItem := range application.Providers {
+			if providerItem.Provider != nil && providerItem.Provider.Category == "Captcha" && providerItem.Rule == rule {
+				return providerItem
+			}
+		}
+	}
+	return nil
+}
+
 func CheckToEnableCaptcha(application *Application, organization, username string, clientIp string) (bool, error) {
-	if len(application.Providers) == 0 {
+	providerItem := GetCaptchaProviderItem(application)
+	if providerItem == nil {
 		return false, nil
 	}
 
-	for _, providerItem := range application.Providers {
-		if providerItem.Provider == nil || providerItem.Provider.Category != "Captcha" {
-			continue
-		}
-
-		if providerItem.Rule == "Internet-Only" {
-			if util.IsInternetIp(clientIp) {
-				return true, nil
-			}
-		}
-
-		if providerItem.Rule == "Dynamic" {
-			user, err := GetUserByFields(organization, username)
-			if err != nil {
-				return false, err
-			}
-
-			if user != nil {
-				failedSigninLimit, _, err := GetFailedSigninConfigByUser(user)
-				if err != nil {
-					return false, err
-				}
-
-				return user.SigninWrongTimes >= failedSigninLimit, nil
-			}
-
-			return false, nil
-		}
-
-		return providerItem.Rule == "Always", nil
+	switch providerItem.Rule {
+	case "Always":
+		return true, nil
+	case "Internet-Only":
+		return util.IsInternetIp(clientIp), nil
 	}
 
-	return false, nil
+	user, err := GetUserByFields(organization, username)
+	if err != nil {
+		return false, err
+	}
+	if user == nil {
+		return false, nil
+	}
+
+	failedSigninLimit, _, err := GetFailedSigninConfigByUser(user)
+	if err != nil {
+		return false, err
+	}
+
+	return user.SigninWrongTimes >= failedSigninLimit, nil
 }

@@ -14,6 +14,8 @@
 
 package controllers
 
+import "encoding/json"
+
 type TokenRequest struct {
 	Assertion           string `json:"assertion"`
 	ClientId            string `json:"client_id"`
@@ -27,11 +29,23 @@ type TokenRequest struct {
 	Nonce               string `json:"nonce"`
 	Username            string `json:"username"`
 	Password            string `json:"password"`
+	CountryCode         string `json:"country_code"`
 	Tag                 string `json:"tag"`
 	Avatar              string `json:"avatar"`
+	PhoneCode           string `json:"phone_code"`
+	PhoneRequired       bool   `json:"phone_required"`
 	RefreshToken        string `json:"refresh_token"`
 	SubjectToken        string `json:"subject_token"`
 	SubjectTokenType    string `json:"subject_token_type"`
+	ActorToken          string `json:"actor_token"`
+	ActorTokenType      string `json:"actor_token_type"`
+	RequestedTokenType  string `json:"requested_token_type"`
+	Connection          string `json:"connection"`
 	Audience            string `json:"audience"`
 	Resource            string `json:"resource"` // RFC 8707 Resource Indicator
+
+	// the task of a token exchange: RFC 9396 authorization_details (an array, or a string of one), lifetime and uses
+	AuthorizationDetails json.RawMessage `json:"authorization_details"`
+	ExpiresIn            interface{}     `json:"expires_in"`
+	MaxUses              interface{}     `json:"max_uses"`
 }

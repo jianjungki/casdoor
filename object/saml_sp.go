@@ -40,7 +40,7 @@ func IsValidSamlRedirectURL(redirectURL, host string) bool {
 	if err != nil || parsed.Host == "" {
 		return false
 	}
-	_, origin := getOriginFromHost(host)
+	_, origin := GetOriginFromHost(host)
 	originParsed, err := url.Parse(origin)
 	if err != nil {
 		return false
@@ -193,7 +193,7 @@ func GenerateSamlRequest(id, relayState, host, lang string) (auth string, method
 }
 
 func buildSp(provider *Provider, samlResponse string, host string) (*saml2.SAMLServiceProvider, error) {
-	_, origin := getOriginFromHost(host)
+	_, origin := GetOriginFromHost(host)
 
 	certStore, err := buildSpCertificateStore(provider)
 	if err != nil {
@@ -225,7 +225,18 @@ func buildSp(provider *Provider, samlResponse string, host string) (*saml2.SAMLS
 }
 
 func buildSpKeyStore() (dsig.X509KeyStore, error) {
-	keyPair, err := tls.LoadX509KeyPair("object/token_jwt_key.pem", "object/token_jwt_key.key")
+	cert, err := getCert("admin", "cert-built-in")
+	if err != nil {
+		return nil, err
+	}
+	if cert != nil && cert.IsHsmKey() {
+		return nil, fmt.Errorf("the private key of the cert: admin/cert-built-in is in the HSM, Casdoor can't sign SAML requests to identity providers with it")
+	}
+	if cert == nil || cert.Certificate == "" || cert.PrivateKey == "" {
+		return nil, fmt.Errorf("the cert: admin/cert-built-in is not found")
+	}
+
+	keyPair, err := tls.X509KeyPair([]byte(cert.Certificate), []byte(cert.PrivateKey))
 	if err != nil {
 		return nil, err
 	}

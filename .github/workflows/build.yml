@@ -1,7 +1,7 @@
 name: Build
 
 env:
-  GO_VERSION: "1.25.8"
+  GO_VERSION: "1.26.10"
 
 on:
   push:
@@ -43,7 +43,7 @@ jobs:
       - uses: actions/checkout@v3
       - uses: actions/setup-node@v3
         with:
-          node-version: 20
+          node-version: 24
           cache: "yarn"
           cache-dependency-path: ./web/yarn.lock
       - run: yarn install
@@ -58,6 +58,50 @@ jobs:
         with:
           name: frontend-build-${{ github.run_id }}
           path: ./web/build
+
+  # every master commit's frontend build is published as casdoor-web@0.0.0-c<commit>, servers running that commit
+  # install it instead of building it and let browsers load it from a public npm CDN (frontendCdnUrl in app.conf)
+  frontend-npm:
+    name: Front-end npm package
+    runs-on: ubuntu-latest
+    needs: [frontend]
+    if: github.repository == 'casdoor/casdoor' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download frontend build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-build-${{ github.run_id }}
+          path: ./build
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+      - run: npm install -g npm@latest
+      - name: Publish
+        working-directory: ./build
+        run: |
+          cat > package.json <<EOF
+          {
+            "name": "casdoor-web",
+            "version": "0.0.0-c${GITHUB_SHA}",
+            "description": "The built frontend of Casdoor commit ${GITHUB_SHA}, for serving it from a CDN",
+            "license": "SEE LICENSE IN LICENSE",
+            "homepage": "https://casdoor.org",
+            "repository": {
+              "type": "git",
+              "url": "git+https://github.com/casdoor/casdoor.git"
+            }
+          }
+          EOF
+          printf '%s\n' "The code built from the directories named ee (web/src/ee) is licensed under the Casdoor Enterprise License: https://github.com/casdoor/casdoor/blob/${GITHUB_SHA}/ee/LICENSE" "Everything else is licensed under the Apache License 2.0: https://github.com/casdoor/casdoor/blob/${GITHUB_SHA}/LICENSE" > LICENSE
+          if npm view "casdoor-web@0.0.0-c${GITHUB_SHA}" version >/dev/null 2>&1; then
+            echo "casdoor-web@0.0.0-c${GITHUB_SHA} is already published, skipping"
+          else
+            npm publish --tag master --access public
+          fi
 
   backend:
     name: Back-end
@@ -134,9 +178,12 @@ jobs:
       - name: start backend
         run: nohup go run ./main.go > /tmp/backend.log 2>&1 &
         working-directory: ./
+        # the cypress tests sign in as built-in/admin with this password
+        env:
+          initAdminPassword: "123"
       - uses: actions/setup-node@v3
         with:
-          node-version: 20
+          node-version: 24
           cache: "yarn"
           cache-dependency-path: ./web/yarn.lock
       # Restored before `yarn install`, whose Cypress postinstall is what fills
@@ -165,7 +212,7 @@ jobs:
             echo "Waiting... ($i/60)"
             sleep 1
           done
-      - uses: cypress-io/github-action@v5
+      - uses: cypress-io/github-action@v7
         with:
           browser: chrome
           # `yarn install` above already installed everything, Cypress included.
@@ -236,6 +283,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      packages: write
     if: github.repository == 'casdoor/casdoor' && startsWith(github.ref, 'refs/tags/v')
     needs: [frontend, backend, linter, e2e]
     steps:
@@ -246,19 +294,21 @@ jobs:
           # needs the full history and the tags, not the default shallow clone.
           fetch-depth: 0
 
-      # Registry versions keep the historical, un-prefixed form: tag `v1.2.3`
-      # publishes `1.2.3`. `latest` is skipped for pre-release tags such as
+      # Tag `v1.2.3` publishes images `1.2.3`, `v1.2.3`, `1.2`, `1` and `latest`.
+      # Pre-release tags such as `v1.2.3-beta.1` only publish `1.2.3-beta.1` and
       # `v1.2.3-beta.1`.
       - name: Resolve the released version
         id: version
         run: |
           version=${GITHUB_REF_NAME#v}
           echo "version=$version" >> $GITHUB_OUTPUT
-          if [[ "$version" == *-* ]]; then
-            echo "prerelease=true" >> $GITHUB_OUTPUT
-          else
-            echo "prerelease=false" >> $GITHUB_OUTPUT
-          fi
+          for image in casdoor casdoor-all-in-one; do
+            tags="casbin/$image:$version,casbin/$image:v$version"
+            if [[ "$version" != *-* ]]; then
+              tags="$tags,casbin/$image:${version%.*},casbin/$image:${version%%.*},casbin/$image:latest"
+            fi
+            echo "$image=$tags" >> $GITHUB_OUTPUT
+          done
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v2
@@ -282,9 +332,8 @@ jobs:
           target: STANDARD
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            casbin/casdoor:${{ steps.version.outputs.version }}
-            ${{ steps.version.outputs.prerelease == 'false' && 'casbin/casdoor:latest' || '' }}
+          tags: ${{ steps.version.outputs.casdoor }}
+          build-args: VERSION=${{ github.ref_name }}
 
       - name: Push All In One Version to Docker Hub
         uses: docker/build-push-action@v3
@@ -293,15 +342,38 @@ jobs:
           target: ALLINONE
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            casbin/casdoor-all-in-one:${{ steps.version.outputs.version }}
-            ${{ steps.version.outputs.prerelease == 'false' && 'casbin/casdoor-all-in-one:latest' || '' }}
+          tags: ${{ steps.version.outputs['casdoor-all-in-one'] }}
+          build-args: VERSION=${{ github.ref_name }}
 
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v1
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The chart is published as `casdoor` on GHCR, which is what Artifact Hub
+      # lists. `casbin/casdoor` on Docker Hub is the image and uses the same tags,
+      # so Docker Hub keeps the old `casdoor-helm-charts` name for existing installs.
       - name: Package and push Helm chart
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          REGISTRY=oci://registry-1.docker.io/casbin
-
           helm package manifests/casdoor --version "$VERSION" --app-version "$VERSION"
-          helm push casdoor-helm-charts-$VERSION.tgz $REGISTRY
+          helm push casdoor-$VERSION.tgz oci://ghcr.io/casdoor/helm-charts
+
+          sed -i 's/^name: casdoor$/name: casdoor-helm-charts/' manifests/casdoor/Chart.yaml
+          helm package manifests/casdoor --version "$VERSION" --app-version "$VERSION"
+          helm push casdoor-helm-charts-$VERSION.tgz oci://registry-1.docker.io/casbin
+
+      - name: Set up ORAS
+        uses: oras-project/setup-oras@v1
+
+      - name: Push Artifact Hub metadata
+        working-directory: manifests
+        run: |
+          for ref in ghcr.io/casdoor/helm-charts/casdoor registry-1.docker.io/casbin/casdoor-helm-charts; do
+            oras push "$ref:artifacthub.io" \
+              --config /dev/null:application/vnd.cncf.artifacthub.config.v1+yaml \
+              artifacthub-repo.yml:application/vnd.cncf.artifacthub.repository-metadata.layer.v1.yaml
+          done

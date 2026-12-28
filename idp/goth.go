@@ -92,7 +92,7 @@ type GothIdProvider struct {
 	CodeVerifier string
 }
 
-func NewGothIdProvider(providerType string, clientId string, clientSecret string, clientId2 string, clientSecret2 string, redirectUrl string, hostUrl string) (*GothIdProvider, error) {
+func NewGothIdProvider(providerType string, subType string, clientId string, clientSecret string, clientId2 string, clientSecret2 string, redirectUrl string, hostUrl string) (*GothIdProvider, error) {
 	var idp GothIdProvider
 	switch providerType {
 	case "Amazon":
@@ -306,9 +306,13 @@ func NewGothIdProvider(providerType string, clientId string, clientSecret string
 			Provider: patreon.New(clientId, clientSecret, redirectUrl),
 			Session:  &patreon.Session{},
 		}
-	case "Paypal":
+	case "Paypal", "PayPal":
+		paypalOidcUrl := "https://www.paypal.com/webapps/auth/protocol/openidconnect/v1"
+		if subType == "Sandbox" {
+			paypalOidcUrl = "https://www.sandbox.paypal.com/webapps/auth/protocol/openidconnect/v1"
+		}
 		idp = GothIdProvider{
-			Provider: paypal.New(clientId, clientSecret, redirectUrl),
+			Provider: paypal.NewCustomisedURL(clientId, clientSecret, redirectUrl, paypalOidcUrl+"/authorize", paypalOidcUrl+"/tokenservice", paypalOidcUrl+"/userinfo"),
 			Session:  &paypal.Session{},
 		}
 	case "SalesForce":
@@ -481,6 +485,12 @@ func (idp *GothIdProvider) GetUserInfo(token *oauth2.Token) (*UserInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	if session, ok := idp.Session.(*apple.Session); ok && gothUser.RawData == nil {
+		gothUser.RawData = map[string]interface{}{
+			"email_verified":   session.ID.EmailVerified,
+			"is_private_email": session.ID.IsPrivateEmail,
+		}
+	}
 	return getUser(gothUser, idp.Provider.Name()), nil
 }
 
@@ -553,18 +563,15 @@ func getUser(gothUser goth.User, provider string) *UserInfo {
 	return &user
 }
 
-// gothEmailVerifiedProviders only ever return an email the account has confirmed,
-// or one issued by the user's organization directory.
+// gothEmailVerifiedProviders only ever return an email the account has confirmed.
 var gothEmailVerifiedProviders = map[string]bool{
-	"azuread":         true,
-	"facebook":        true,
-	"github":          true,
-	"gitlab":          true,
-	"google":          true,
-	"linkedin":        true,
-	"microsoftonline": true,
-	"slack":           true,
-	"yahoo":           true,
+	"facebook": true,
+	"github":   true,
+	"gitlab":   true,
+	"google":   true,
+	"linkedin": true,
+	"slack":    true,
+	"yahoo":    true,
 }
 
 // isGothEmailVerified reports whether the provider vouches for gothUser.Email, from the
@@ -581,7 +588,20 @@ func isGothEmailVerified(gothUser goth.User, provider string) bool {
 			return v == "true"
 		}
 	}
+	if provider == "azureadv2" || provider == "microsoftonline" {
+		return isMicrosoftEmailVerified(gothUser)
+	}
 	return gothEmailVerifiedProviders[provider]
+}
+
+// isMicrosoftEmailVerified trusts the Graph mail only when it is the user's own UPN, whose
+// domain the tenant has proven it owns; the mail attribute alone can be set to anything.
+func isMicrosoftEmailVerified(gothUser goth.User) bool {
+	upn, _ := gothUser.RawData["userPrincipalName"].(string)
+	if upn == "" || strings.Contains(upn, "#EXT#") {
+		return false
+	}
+	return strings.EqualFold(gothUser.Email, upn)
 }
 
 func getName(firstName, lastName string) string {

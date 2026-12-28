@@ -132,7 +132,17 @@ func (c *ApiController) Enforce() {
 			return
 		}
 	} else if resourceId != "" {
-		permissions, err = object.GetPermissionsByResource(resourceId)
+		isGlobalAdmin, user := c.isGlobalAdmin()
+		if user == nil {
+			c.ResponseError(c.T("auth:Unauthorized operation"))
+			return
+		}
+
+		permissionOwner := user.Owner
+		if isGlobalAdmin {
+			permissionOwner = ""
+		}
+		permissions, err = object.GetPermissionsByResource(permissionOwner, resourceId)
 		if err != nil {
 			c.ResponseError(err.Error())
 			return
@@ -314,13 +324,9 @@ func (c *ApiController) BatchEnforce() {
 // @Success 200 {object} controllers.Response The Response object
 // @router /get-all-objects [get]
 func (c *ApiController) GetAllObjects() {
-	userId := c.Ctx.Input.Query("userId")
-	if userId == "" {
-		userId = c.GetSessionUsername()
-		if userId == "" {
-			c.ResponseError(c.T("general:Please login first"))
-			return
-		}
+	userId, ok := c.getCasbinQueryUserId()
+	if !ok {
+		return
 	}
 
 	objects, err := object.GetAllObjects(userId)
@@ -340,13 +346,9 @@ func (c *ApiController) GetAllObjects() {
 // @Success 200 {object} controllers.Response The Response object
 // @router /get-all-actions [get]
 func (c *ApiController) GetAllActions() {
-	userId := c.Ctx.Input.Query("userId")
-	if userId == "" {
-		userId = c.GetSessionUsername()
-		if userId == "" {
-			c.ResponseError(c.T("general:Please login first"))
-			return
-		}
+	userId, ok := c.getCasbinQueryUserId()
+	if !ok {
+		return
 	}
 
 	actions, err := object.GetAllActions(userId)
@@ -366,13 +368,9 @@ func (c *ApiController) GetAllActions() {
 // @Success 200 {object} controllers.Response The Response object
 // @router /get-all-roles [get]
 func (c *ApiController) GetAllRoles() {
-	userId := c.Ctx.Input.Query("userId")
-	if userId == "" {
-		userId = c.GetSessionUsername()
-		if userId == "" {
-			c.ResponseError(c.T("general:Please login first"))
-			return
-		}
+	userId, ok := c.getCasbinQueryUserId()
+	if !ok {
+		return
 	}
 
 	roles, err := object.GetAllRoles(userId)
@@ -382,4 +380,24 @@ func (c *ApiController) GetAllRoles() {
 	}
 
 	c.ResponseOk(roles)
+}
+
+func (c *ApiController) getCasbinQueryUserId() (string, bool) {
+	sessionUserId := c.GetSessionUsername()
+	if sessionUserId == "" {
+		c.ResponseError(c.T("general:Please login first"))
+		return "", false
+	}
+
+	userId := c.Ctx.Input.Query("userId")
+	if userId == "" || userId == sessionUserId {
+		return sessionUserId, true
+	}
+
+	hasPermission, err := object.CheckUserPermission(sessionUserId, userId, true, c.GetAcceptLanguage())
+	if !hasPermission {
+		c.ResponseError(err.Error())
+		return "", false
+	}
+	return userId, true
 }

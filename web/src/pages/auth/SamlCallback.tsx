@@ -85,7 +85,7 @@ export default function SamlCallback() {
       provider: providerName,
       state: state,
       application: applicationName,
-      redirectUri: `${window.location.origin}/callback`,
+      redirectUri: `${Setting.getOriginUrl()}/callback`,
       method: "signup",
       relayState: relayState,
       samlResponse: encodeURIComponent(samlResponse),
@@ -102,7 +102,7 @@ export default function SamlCallback() {
         navigate(Setting.getFromLink());
       } else if (responseType === "code") {
         Setting.goToLink(
-          `${redirectUri}?code=${encodeURIComponent(res.data)}&state=${encodeURIComponent(state)}`,
+          `${redirectUri}?code=${encodeURIComponent(res.data)}&state=${encodeURIComponent(state)}${Setting.getOAuthIssuerParam()}`,
         );
       }
     };
@@ -111,9 +111,11 @@ export default function SamlCallback() {
     const checkMfa = (res: any, onDone: (res: any) => void) => {
       if (res.data === Setting.RequiredUpdatePassword) {
         Setting.goToUpdatePassword(applicationName || undefined);
+      } else if (res.data === Setting.RequiredContact) {
+        Setting.goToContactPrompt(applicationName || undefined, res.data2);
       } else if (res.data === "RequiredMfa") {
-        localStorage.setItem("mfaRedirectUrl", window.location.origin);
-        Setting.goToLink(window.location.origin);
+        localStorage.setItem("mfaRedirectUrl", Setting.getOriginUrl());
+        Setting.goToLink(Setting.getOriginUrl());
       } else if (res.data === NextMfa) {
         // the panel needs the application for its branding and the captcha rule
         // behind "Get Code"; with only a clientId there is no name to fetch by
@@ -127,7 +129,7 @@ export default function SamlCallback() {
           values: {...body, providerBack: body.provider, provider: ""},
           // the same params antd hands MfaAuthVerifyForm, so the re-post keeps the OAuth context
           authParams: {clientId, responseType, redirectUri, state},
-          onSuccess: onDone,
+          onSuccess: (mfaRes: any) => checkMfa(mfaRes, onDone),
         });
       } else if (res.data === "SelectPlan") {
         const pricing = res.data2;

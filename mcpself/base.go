@@ -18,10 +18,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/beego/beego/v2/server/web"
 	"github.com/casdoor/casdoor/object"
+	"github.com/casdoor/casdoor/util"
 )
+
+// SupportedProtocolVersions are the MCP revisions the server speaks, newest first
+var SupportedProtocolVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
 
 // MCP JSON-RPC 2.0 structures
 type McpRequest struct {
@@ -99,7 +104,25 @@ type UpdateApplicationArgs struct {
 }
 
 type DeleteApplicationArgs struct {
+	Id          string             `json:"id"`
+	Owner       string             `json:"owner"`
+	Name        string             `json:"name"`
 	Application object.Application `json:"application"`
+}
+
+// GetId is the application to delete: its ID, its owner and name, or the application object
+func (args DeleteApplicationArgs) GetId() string {
+	if args.Id != "" {
+		return args.Id
+	}
+	owner, name := args.Owner, args.Name
+	if name == "" {
+		owner, name = args.Application.Owner, args.Application.Name
+	}
+	if owner == "" {
+		owner = "admin"
+	}
+	return util.GetId(owner, name)
 }
 
 type GetUsersArgs struct {
@@ -109,6 +132,7 @@ type GetUsersArgs struct {
 type GetUserArgs struct {
 	Id    string `json:"id"`
 	Owner string `json:"owner"`
+	Name  string `json:"name"`
 	Email string `json:"email"`
 	Phone string `json:"phone"`
 }
@@ -117,13 +141,39 @@ type AddUserArgs struct {
 	User object.User `json:"user"`
 }
 
+// the user's fields may also be given directly instead of inside "user"
+func (args *AddUserArgs) UnmarshalJSON(data []byte) error {
+	var wrapped struct {
+		User *object.User `json:"user"`
+	}
+	if err := json.Unmarshal(data, &wrapped); err != nil {
+		return err
+	}
+	if wrapped.User != nil {
+		args.User = *wrapped.User
+		return nil
+	}
+	return json.Unmarshal(data, &args.User)
+}
+
 type UpdateUserArgs struct {
 	Id   string      `json:"id"`
 	User object.User `json:"user"`
 }
 
 type DeleteUserArgs struct {
-	User object.User `json:"user"`
+	Id    string      `json:"id"`
+	Owner string      `json:"owner"`
+	Name  string      `json:"name"`
+	User  object.User `json:"user"`
+}
+
+// GetId is the user to delete: its ID, or its owner and name
+func (args DeleteUserArgs) GetId() string {
+	if args.Id != "" {
+		return args.Id
+	}
+	return util.GetId(args.Owner, args.Name)
 }
 
 type McpCallToolResult struct {
@@ -176,7 +226,7 @@ func BuildMcpResponse(id interface{}, result interface{}, err *McpError) McpResp
 
 // sendInvalidParamsError sends an invalid params error
 func (c *McpController) sendInvalidParamsError(id interface{}, details string) {
-	c.McpResponseError(id, -32602, "Invalid params", details)
+	c.McpResponseError(id, -32602, "Invalid params: "+util.GetReadableError(details), details)
 }
 
 // SendToolResult sends a successful tool execution result
@@ -198,7 +248,7 @@ func (c *McpController) SendToolErrorResult(id interface{}, errorMsg string) {
 		Content: []TextContent{
 			{
 				Type: "text",
-				Text: errorMsg,
+				Text: util.GetReadableError(errorMsg),
 			},
 		},
 		IsError: true,
@@ -237,12 +287,17 @@ func (c *McpController) HandleMcp() {
 		return
 	}
 
+	// a notification gets no response, only 202 Accepted
+	if req.ID == nil {
+		c.Ctx.Output.SetStatus(http.StatusAccepted)
+		c.Ctx.Output.Body([]byte{})
+		return
+	}
+
 	// Handle different MCP methods
 	switch req.Method {
 	case "initialize":
 		c.handleInitialize(req)
-	case "notifications/initialized":
-		c.handleNotificationsInitialized(req)
 	case "ping":
 		c.handlePing(req)
 	case "tools/list":
@@ -264,11 +319,20 @@ func (c *McpController) handleInitialize(req McpRequest) {
 		}
 	}
 
+	// answer with the client's version when the server supports it, otherwise with the latest one
+	protocolVersion := SupportedProtocolVersions[0]
+	for _, version := range SupportedProtocolVersions {
+		if version == params.ProtocolVersion {
+			protocolVersion = version
+			break
+		}
+	}
+
 	result := McpInitializeResult{
-		ProtocolVersion: "2024-11-05",
+		ProtocolVersion: protocolVersion,
 		Capabilities: McpServerCapabilities{
 			Tools: map[string]interface{}{
-				"listChanged": true,
+				"listChanged": false,
 			},
 		},
 		ServerInfo: McpImplementation{
@@ -280,11 +344,6 @@ func (c *McpController) handleInitialize(req McpRequest) {
 	c.McpResponseOk(req.ID, result)
 }
 
-func (c *McpController) handleNotificationsInitialized(req McpRequest) {
-	c.Ctx.Output.SetStatus(http.StatusAccepted)
-	c.Ctx.Output.Body([]byte{})
-}
-
 func (c *McpController) handlePing(req McpRequest) {
 	// ping method is used to check if the server is alive and responsive
 	// Return an empty object as result to indicate server is active
@@ -293,24 +352,13 @@ func (c *McpController) handlePing(req McpRequest) {
 
 func (c *McpController) handleToolsList(req McpRequest) {
 	allTools := c.getAllTools()
+	if McpExtension != nil {
+		allTools = McpExtension.ListTools(allTools)
+	}
 
-	// Get JWT claims from the request
-	claims := c.GetClaimsFromToken()
-
-	// If no token is present, check session authentication
-	if claims == nil {
-		username := c.GetSessionUsername()
-		// If user is authenticated via session, return all tools (backward compatibility)
-		if username != "" {
-			result := McpListToolsResult{
-				Tools: allTools,
-			}
-			c.McpResponseOk(req.ID, result)
-			return
-		}
-
-		// Unauthenticated request - return all tools for discovery
-		// This allows clients to see what tools are available before authenticating
+	grantedScopes, isScoped := c.GetGrantedScopes()
+	if !isScoped {
+		// A session signed in interactively (not via an access token) sees all tools
 		result := McpListToolsResult{
 			Tools: allTools,
 		}
@@ -318,12 +366,10 @@ func (c *McpController) handleToolsList(req McpRequest) {
 		return
 	}
 
-	// Token-based authentication - filter tools by scopes
-	grantedScopes := GetScopesFromClaims(claims)
-	allowedTools := GetToolsForScopes(grantedScopes, BuiltinScopes)
+	allowedTools := GetToolsForScopes(grantedScopes, getScopeRegistry())
 
 	// Filter tools based on allowed scopes
-	var filteredTools []McpTool
+	filteredTools := []McpTool{}
 	for _, tool := range allTools {
 		if allowedTools[tool.Name] {
 			filteredTools = append(filteredTools, tool)
@@ -350,6 +396,18 @@ func (c *McpController) handleToolsCall(req McpRequest) {
 		return // Error already sent by checkToolPermission
 	}
 
+	if McpExtension != nil {
+		McpExtension.CallTool(c, req.ID, params.Name, params.Arguments, func() {
+			c.callTool(req.ID, params)
+		})
+		return
+	}
+	c.callTool(req.ID, params)
+}
+
+// callTool runs one of the server's own tools
+func (c *McpController) callTool(id interface{}, params McpCallToolParams) {
+	req := McpRequest{ID: id}
 	// Route to the appropriate tool handler
 	switch params.Name {
 	case "get_applications":
@@ -422,6 +480,13 @@ func (c *McpController) handleToolsCall(req McpRequest) {
 			return
 		}
 		c.handleDeleteUserTool(req.ID, args)
+	case "get_migrations", "get_migration", "plan_migration", "apply_migration", "undo_migration":
+		var args MigrationArgs
+		if err := json.Unmarshal(params.Arguments, &args); err != nil {
+			c.sendInvalidParamsError(req.ID, err.Error())
+			return
+		}
+		c.callMigrationTool(req.ID, params.Name, args)
 	default:
 		c.McpResponseError(req.ID, -32602, "Invalid tool name", fmt.Sprintf("Tool '%s' not found", params.Name))
 	}
@@ -430,15 +495,10 @@ func (c *McpController) handleToolsCall(req McpRequest) {
 // checkToolPermission validates that the current token has the required scope for the tool
 // Returns false and sends an error response if permission is denied
 func (c *McpController) checkToolPermission(id interface{}, toolName string) bool {
-	// Get JWT claims from the request
-	claims := c.GetClaimsFromToken()
-
-	// If no token is present, check if the user is authenticated via session
-	if claims == nil {
-		username := c.GetSessionUsername()
-		// If user is authenticated via session (e.g., session cookie), allow access
-		// This maintains backward compatibility with existing session-based auth
-		if username != "" {
+	grantedScopes, isScoped := c.GetGrantedScopes()
+	if !isScoped {
+		// A session signed in interactively (not via an access token) keeps full access
+		if c.GetSessionUsername() != "" {
 			return true
 		}
 
@@ -447,11 +507,8 @@ func (c *McpController) checkToolPermission(id interface{}, toolName string) boo
 		return false
 	}
 
-	// Extract scopes from claims
-	grantedScopes := GetScopesFromClaims(claims)
-
 	// Get allowed tools for the granted scopes
-	allowedTools := GetToolsForScopes(grantedScopes, BuiltinScopes)
+	allowedTools := GetToolsForScopes(grantedScopes, getScopeRegistry())
 
 	// Check if the requested tool is allowed
 	if !allowedTools[toolName] {
@@ -462,10 +519,19 @@ func (c *McpController) checkToolPermission(id interface{}, toolName string) boo
 	return true
 }
 
-// sendInsufficientScopeError sends an error response for insufficient scope
+// sendInsufficientScopeError answers 403 with an "insufficient_scope" challenge (RFC 6750 section 3.1), whose
+// scope keeps the granted scopes and adds the required one, so that the MCP client can ask the user for it
 func (c *McpController) sendInsufficientScopeError(id interface{}, toolName string, grantedScopes []string) {
 	// Find required scope for this tool
-	requiredScope := GetRequiredScopeForTool(toolName, BuiltinScopes)
+	requiredScope := GetRequiredScopeForTool(toolName, getScopeRegistry())
+
+	challengeScopes := append([]string{}, grantedScopes...)
+	if requiredScope != "" && !util.InSlice(challengeScopes, requiredScope) {
+		challengeScopes = append(challengeScopes, requiredScope)
+	}
+	c.Ctx.Output.Header("WWW-Authenticate", fmt.Sprintf("Bearer error=\"insufficient_scope\", scope=\"%s\", resource_metadata=\"%s\", error_description=\"The tool %s requires the scope %s\"",
+		strings.Join(challengeScopes, " "), GetResourceMetadataUrl(c.Ctx.Request), toolName, requiredScope))
+	c.Ctx.Output.SetStatus(http.StatusForbidden)
 
 	errorData := map[string]interface{}{
 		"tool":           toolName,
@@ -480,7 +546,7 @@ func (c *McpController) sendInsufficientScopeError(id interface{}, toolName stri
 
 // getAllTools returns all available MCP tools
 func (c *McpController) getAllTools() []McpTool {
-	return []McpTool{
+	tools := []McpTool{
 		{
 			Name:        "get_applications",
 			Description: "Get all applications for a specific owner",
@@ -543,16 +609,27 @@ func (c *McpController) getAllTools() []McpTool {
 		},
 		{
 			Name:        "delete_application",
-			Description: "Delete an application",
+			Description: "Delete an application, given by its ID or by the application object",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
+					"id": map[string]interface{}{
+						"type":        "string",
+						"description": "The ID of the application in the format of owner/name (e.g., admin/app-example)",
+					},
+					"owner": map[string]interface{}{
+						"type":        "string",
+						"description": "The owner of the application, admin by default, used with name when no ID is given",
+					},
+					"name": map[string]interface{}{
+						"type":        "string",
+						"description": "The name of the application, used with owner when no ID is given",
+					},
 					"application": map[string]interface{}{
 						"type":        "object",
-						"description": "The application object to delete",
+						"description": "The application object to delete, used when no ID is given",
 					},
 				},
-				"required": []string{"application"},
 			},
 		},
 		{
@@ -571,7 +648,7 @@ func (c *McpController) getAllTools() []McpTool {
 		},
 		{
 			Name:        "get_user",
-			Description: "Get the detail of a specific user by id, or by owner+email, or by owner+phone",
+			Description: "Get the detail of a specific user by id, or by owner+name, owner+email or owner+phone",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -581,7 +658,11 @@ func (c *McpController) getAllTools() []McpTool {
 					},
 					"owner": map[string]interface{}{
 						"type":        "string",
-						"description": "The owner (organization name) — used together with email or phone",
+						"description": "The owner (organization name) — used together with name, email or phone",
+					},
+					"name": map[string]interface{}{
+						"type":        "string",
+						"description": "Look up user by name (requires owner)",
 					},
 					"email": map[string]interface{}{
 						"type":        "string",
@@ -602,7 +683,7 @@ func (c *McpController) getAllTools() []McpTool {
 				"properties": map[string]interface{}{
 					"user": map[string]interface{}{
 						"type":        "object",
-						"description": "The user object to add",
+						"description": "The user object to add, with at least owner and name",
 					},
 				},
 				"required": []string{"user"},
@@ -628,17 +709,29 @@ func (c *McpController) getAllTools() []McpTool {
 		},
 		{
 			Name:        "delete_user",
-			Description: "Delete a user",
+			Description: "Delete a user, given by its ID or by the user object",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
+					"id": map[string]interface{}{
+						"type":        "string",
+						"description": "The ID of the user in the format of owner/name (e.g., built-in/alice)",
+					},
+					"owner": map[string]interface{}{
+						"type":        "string",
+						"description": "The organization of the user, used with name when no ID is given",
+					},
+					"name": map[string]interface{}{
+						"type":        "string",
+						"description": "The name of the user, used with owner when no ID is given",
+					},
 					"user": map[string]interface{}{
 						"type":        "object",
-						"description": "The user object to delete",
+						"description": "The user object to delete, used when no ID is given",
 					},
 				},
-				"required": []string{"user"},
 			},
 		},
 	}
+	return append(tools, getMigrationTools()...)
 }

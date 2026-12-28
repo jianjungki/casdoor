@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/casdoor/casdoor/certificate"
+	"github.com/casdoor/casdoor/ee/gm"
+	"github.com/casdoor/casdoor/i18n"
 	"github.com/casdoor/casdoor/util"
 	"github.com/xorm-io/core"
 	"golang.org/x/net/publicsuffix"
@@ -45,6 +47,16 @@ type Cert struct {
 
 	Certificate string `xorm:"mediumtext" json:"certificate"`
 	PrivateKey  string `xorm:"mediumtext" json:"privateKey"`
+
+	// "HSM" when the private key stays in the hardware security module set in app.conf, found by KeyReference: a
+	// PKCS #11 CKA_LABEL (or "id:<hex CKA_ID>")
+	KeyStorage   string `xorm:"varchar(100)" json:"keyStorage"`
+	KeyReference string `xorm:"varchar(200)" json:"keyReference"`
+
+	KeyId               string `xorm:"varchar(100)" json:"keyId"`
+	PreviousKeyId       string `xorm:"varchar(100)" json:"previousKeyId"`
+	PreviousCertificate string `xorm:"mediumtext" json:"previousCertificate"`
+	RotatedTime         string `xorm:"varchar(100)" json:"rotatedTime"`
 }
 
 func GetMaskedCert(cert *Cert) *Cert {
@@ -135,25 +147,15 @@ func getCert(owner string, name string) (*Cert, error) {
 	}
 }
 
-func getCertByName(name string) (*Cert, error) {
-	if name == "" {
-		return nil, nil
-	}
-
-	cert := Cert{Name: name}
-	existed, err := ormer.Engine.Get(&cert)
+func GetCert(id string) (*Cert, error) {
+	owner, name, err := util.GetOwnerAndNameFromIdWithError(id)
 	if err != nil {
-		return &cert, nil
+		return nil, err
 	}
-
-	if existed {
-		return &cert, nil
-	} else {
-		return nil, nil
-	}
+	return getCert(owner, name)
 }
 
-func GetCert(id string) (*Cert, error) {
+func GetCertEx(id string) (*Cert, error) {
 	owner, name, err := util.GetOwnerAndNameFromIdWithError(id)
 	if err != nil {
 		return nil, err
@@ -184,7 +186,7 @@ func UpdateCert(id string, cert *Cert) (bool, error) {
 		}
 	}
 
-	err = cert.populateContent()
+	err = cert.PopulateContent()
 	if err != nil {
 		return false, err
 	}
@@ -197,8 +199,31 @@ func UpdateCert(id string, cert *Cert) (bool, error) {
 	return affected != 0, nil
 }
 
+// CheckCertName keeps a cert name unique across owners, because the name is the "kid" of the
+// global JWKS, where another owner's cert of the same name would be taken for this one.
+func CheckCertName(cert *Cert, oldId string, lang string) error {
+	if cert.GetId() == oldId {
+		return nil
+	}
+
+	session := ormer.Engine.Where("name = ? and owner <> ?", cert.Name, cert.Owner)
+	if oldId != "" {
+		oldOwner, oldName := util.GetOwnerAndNameFromIdNoCheck(oldId)
+		session = session.And("not (owner = ? and name = ?)", oldOwner, oldName)
+	}
+
+	existed, err := session.Exist(&Cert{})
+	if err != nil {
+		return err
+	}
+	if existed {
+		return fmt.Errorf(i18n.Translate(lang, "cert:The cert name: %s is already used by another organization"), cert.Name)
+	}
+	return nil
+}
+
 func AddCert(cert *Cert) (bool, error) {
-	err := cert.populateContent()
+	err := cert.PopulateContent()
 	if err != nil {
 		return false, err
 	}
@@ -224,7 +249,14 @@ func (p *Cert) GetId() string {
 	return fmt.Sprintf("%s/%s", p.Owner, p.Name)
 }
 
-func (p *Cert) populateContent() error {
+func (p *Cert) PopulateContent() error {
+	if p.IsHsmKey() {
+		if PopulateHsmContentHook == nil {
+			return fmt.Errorf("HSM keys need the enterprise features")
+		}
+		return PopulateHsmContentHook(p)
+	}
+
 	if p.Certificate != "" && p.PrivateKey != "" {
 		return nil
 	}
@@ -243,6 +275,12 @@ func (p *Cert) populateContent() error {
 		return nil
 	}
 
+	// a certificate saved without its private key is a public key, such as the client certificate of private_key_jwt,
+	// the key pair is only generated when both are empty
+	if p.Certificate != "" {
+		return nil
+	}
+
 	if len(p.CryptoAlgorithm) < 3 {
 		err := fmt.Errorf("populateContent() error, unsupported crypto algorithm: %s", p.CryptoAlgorithm)
 		return err
@@ -250,6 +288,26 @@ func (p *Cert) populateContent() error {
 
 	if p.CryptoAlgorithm == "RSA" {
 		p.CryptoAlgorithm = "RS256"
+	}
+
+	if IsPqcAlgorithm(p.CryptoAlgorithm) {
+		certificate, privateKey, err := generatePqcKeys(p.CryptoAlgorithm, p.ExpireInYears, p.Name, p.Owner)
+		if err != nil {
+			return err
+		}
+		p.Certificate = certificate
+		p.PrivateKey = privateKey
+		return nil
+	}
+
+	if p.CryptoAlgorithm == gm.Alg {
+		certificate, privateKey, err := gm.GenerateCertificate(p.ExpireInYears, p.Name, p.Owner)
+		if err != nil {
+			return err
+		}
+		p.Certificate = certificate
+		p.PrivateKey = privateKey
+		return nil
 	}
 
 	sigAlgorithm := p.CryptoAlgorithm[:2]
@@ -313,9 +371,9 @@ func RenewCert(cert *Cert) (bool, error) {
 	return UpdateCert(cert.GetId(), cert)
 }
 
-func getCertByApplication(application *Application) (*Cert, error) {
+func GetCertByApplication(application *Application) (*Cert, error) {
 	if application.Cert != "" {
-		return getCertByName(application.Cert)
+		return GetCertEx(util.GetId(application.Organization, application.Cert))
 	} else {
 		return GetDefaultCert()
 	}
@@ -340,6 +398,15 @@ func certChangeTrigger(owner string, oldName string, newName string) error {
 		appSession = appSession.And("organization=?", owner)
 	}
 	_, err = appSession.Cols("cert").Update(&Application{Cert: newName})
+	if err != nil {
+		return err
+	}
+
+	clientCertSession := session.Where("client_cert=?", oldName)
+	if owner != "admin" {
+		clientCertSession = clientCertSession.And("organization=?", owner)
+	}
+	_, err = clientCertSession.Cols("client_cert").Update(&Application{ClientCert: newName})
 	if err != nil {
 		return err
 	}

@@ -1,6 +1,7 @@
 
 import i18next from "i18next";
-import {Copy, Link as LinkIcon} from "lucide-react";
+import {AlertTriangle, Copy, Link as LinkIcon} from "lucide-react";
+import {Alert, AlertDescription} from "@/components/ui/alert";
 import {Button} from "@/components/ui/button";
 import {Input} from "@/components/ui/input";
 import {Switch} from "@/components/ui/switch";
@@ -12,6 +13,12 @@ import type {ApplicationTabProps} from "@/components/application/types";
 import * as Setting from "@/lib/setting";
 
 const SAML_HASH_ALGORITHMS = ["SHA1", "SHA256", "SHA512"];
+const SAML_NAME_FORMATS = [
+  {id: "urn:oasis:names:tc:SAML:2.0:attrname-format:unspecified", name: "Unspecified"},
+  {id: "urn:oasis:names:tc:SAML:2.0:attrname-format:basic", name: "Basic"},
+  {id: "urn:oasis:names:tc:SAML:2.0:attrname-format:uri", name: "UriReference"},
+  {id: "urn:oasis:names:tc:SAML:2.0:attrname-format:X500", name: "x500AttributeName"},
+];
 
 interface ApplicationSamlTabProps extends ApplicationTabProps {
   mode: string;
@@ -29,10 +36,35 @@ export function ApplicationSamlTab({
   samlMetadataUrl,
   idpInitiatedSsoUrl,
 }: ApplicationSamlTabProps) {
+  // both are only noticed when the service provider sends its first user over, see getAuthnRequest() in the backend
+  const hasEntityId = (application.redirectUris ?? []).some((uri: string) => uri !== "");
+  const problems = [
+    hasEntityId ? "" : i18next.t("application:saml-no-entity-id-hint"),
+    application.samlReplyUrl ? "" : i18next.t("application:saml-no-reply-url-hint"),
+  ].filter((problem) => problem !== "");
+
   return (
     <>
+      {problems.length > 0 ? (
+        <div className="col-span-full">
+          <Alert>
+            <AlertTriangle className="size-4" />
+            <AlertDescription>
+              <ul className="list-disc space-y-1 pl-4">
+                {problems.map((problem) => <li key={problem}>{problem}</li>)}
+              </ul>
+            </AlertDescription>
+          </Alert>
+        </div>
+      ) : null}
       <FormRow labelKey="application:SAML reply URL">
         <Input value={application.samlReplyUrl ?? ""} onChange={(e) => updateField("samlReplyUrl", e.target.value)} />
+      </FormRow>
+      <FormRow labelKey="application:SAML single logout URL">
+        <Input
+          value={application.samlSingleLogoutUrl ?? ""}
+          onChange={(e) => updateField("samlSingleLogoutUrl", e.target.value)}
+        />
       </FormRow>
       <FormRow labelKey="application:Enable SAML compression">
         <Switch
@@ -59,6 +91,13 @@ export function ApplicationSamlTab({
         <Switch
           checked={!!application.useEmailAsSamlNameId}
           onCheckedChange={(v) => updateField("useEmailAsSamlNameId", v)}
+        />
+      </FormRow>
+      <FormRow labelKey="application:SAML NameID template">
+        <Input
+          value={application.samlNameIdTemplate ?? ""}
+          placeholder="$user.emailLocalPart.$user.emailDomain@example.com"
+          onChange={(e) => updateField("samlNameIdTemplate", e.target.value)}
         />
       </FormRow>
       <FormRow labelKey="application:Enable SAML POST binding">
@@ -107,7 +146,11 @@ export function ApplicationSamlTab({
               title: i18next.t("general:Name format"),
               width: 220,
               render: (row: any, _i, patch) => (
-                <Input value={row.nameFormat ?? ""} onChange={(e) => patch({nameFormat: e.target.value})} />
+                <SelectField
+                  value={row.nameFormat}
+                  onChange={(v) => patch({nameFormat: v})}
+                  options={SAML_NAME_FORMATS}
+                />
               ),
             },
             {

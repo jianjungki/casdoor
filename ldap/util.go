@@ -56,7 +56,7 @@ var ldapAttributesMapping = map[string]FieldRelation{
 	"uid": {userField: "name", hideOnStarOp: true, fieldMapper: func(user *object.User) message.AttributeValue {
 		return message.AttributeValue(user.Name)
 	}},
-	"displayname": {userField: "displayName", fieldMapper: func(user *object.User) message.AttributeValue {
+	"displayName": {userField: "displayName", fieldMapper: func(user *object.User) message.AttributeValue {
 		return message.AttributeValue(user.DisplayName)
 	}},
 	"email": {userField: "email", fieldMapper: func(user *object.User) message.AttributeValue {
@@ -126,6 +126,9 @@ var ldapAttributesMapping = map[string]FieldRelation{
 }
 
 const ldapMemberOfAttr = "memberOf"
+
+// likeEscaper keeps LIKE metacharacters literal, the same way scim/filter.go does.
+var likeEscaper = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
 
 // userObjectClasses are carried by every published user entry: posixAccount for
 // Unix logins, the Samba ones for SMB clients such as Synology DSM and TrueNAS.
@@ -226,37 +229,36 @@ func getNameAndOrgFromDN(DN string) (string, string, error) {
 	return params["cn"], params["ou"], nil
 }
 
-func getNameAndOrgFromFilter(baseDN, filter string) (string, string, int) {
-	if !strings.Contains(baseDN, "ou=") {
+func getNameAndOrgFromFilter(baseDN string, filter message.Filter) (string, string, int) {
+	if !strings.Contains(strings.ToLower(baseDN), "ou=") {
 		return "", "", ldap.LDAPResultInvalidDNSyntax
 	}
 
 	name, org, err := getNameAndOrgFromDN(fmt.Sprintf("cn=%s,", getUsername(filter)) + baseDN)
 	if err != nil {
-		panic(err)
+		return "", "", ldap.LDAPResultInvalidDNSyntax
 	}
 
 	return name, org, ldap.LDAPResultSuccess
 }
 
-func getUsername(filter string) string {
-	nameIndex := strings.Index(filter, "cn=")
-	if nameIndex == -1 {
-		nameIndex = strings.Index(filter, "uid=")
-		if nameIndex == -1 {
-			return "*"
-		} else {
-			nameIndex += 4
+// getUsername returns the user a filter requires by an exact cn or uid match,
+// or "*" when it can match other users (OR, NOT, wildcards).
+func getUsername(filter message.Filter) string {
+	switch f := filter.(type) {
+	case message.FilterEqualityMatch:
+		attr := string(f.AttributeDesc())
+		if strings.EqualFold(attr, "cn") || strings.EqualFold(attr, "uid") {
+			return string(f.AssertionValue())
 		}
-	} else {
-		nameIndex += 3
+	case message.FilterAnd:
+		for _, child := range f {
+			if name := getUsername(child); name != "*" {
+				return name
+			}
+		}
 	}
-
-	var name string
-	for i := nameIndex; filter[i] != ')'; i++ {
-		name = name + string(filter[i])
-	}
-	return name
+	return "*"
 }
 
 func stringInSlice(value string, list []string) bool {
@@ -268,9 +270,25 @@ func stringInSlice(value string, list []string) bool {
 	return false
 }
 
+var ldapPasswordAttrs = []string{"userPassword", "sambaNTPassword"}
+
+func isLdapPasswordAttr(attr string) bool {
+	for _, passwordAttr := range ldapPasswordAttrs {
+		if strings.EqualFold(attr, passwordAttr) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsLdapAttrAllowed checks whether the given LDAP attribute is allowed for the organization.
-// An empty filter or a filter containing "All" means all attributes are allowed.
+// An empty filter or a filter containing "All" means all attributes are allowed, except the
+// password attributes, which are only published when the organization enables them.
 func IsLdapAttrAllowed(org *object.Organization, attr string) bool {
+	if isLdapPasswordAttr(attr) && (org == nil || !org.EnableLdapPassword) {
+		return false
+	}
+
 	if org == nil || len(org.LdapAttributes) == 0 {
 		return true
 	}
@@ -373,7 +391,7 @@ func (q *userSearchFilter) buildCondition(filter interface{}, conjunctive bool) 
 			return attribute.buildCoarseCondition(value), nil
 		}
 
-		if attr == ldapMemberOfAttr {
+		if strings.EqualFold(attr, ldapMemberOfAttr) {
 			var names []string
 			groupId := string(f.AssertionValue())
 			// Accept the DN form (cn=name,ou=owner,...) emitted by memberOf and
@@ -425,21 +443,24 @@ func (q *userSearchFilter) buildCondition(filter interface{}, conjunctive bool) 
 		if err != nil {
 			return nil, err
 		}
+		// initial*any*final: only the initial part anchors the start, only the final part the end
 		var expr string
+		hasFinal := false
 		for _, substring := range f.Substrings() {
 			switch s := substring.(type) {
 			case message.SubstringInitial:
-				expr += string(s) + "%"
-				continue
+				expr += likeEscaper.Replace(string(s))
 			case message.SubstringAny:
-				expr += string(s) + "%"
-				continue
+				expr += "%" + likeEscaper.Replace(string(s))
 			case message.SubstringFinal:
-				expr += string(s)
-				continue
+				expr += "%" + likeEscaper.Replace(string(s))
+				hasFinal = true
 			}
 		}
-		return builder.Expr(field+" LIKE ?", expr), nil
+		if !hasFinal {
+			expr += "%"
+		}
+		return builder.Expr(field+" LIKE ? ESCAPE '!'", expr), nil
 	default:
 		return nil, fmt.Errorf("LDAP filter operation %#v not supported", f)
 	}
@@ -458,7 +479,7 @@ func GetFilteredUsers(m *ldap.Message) (filteredUsers []*object.User, code int) 
 	var err error
 	r := m.GetSearchRequest()
 
-	name, org, code := getNameAndOrgFromFilter(string(r.BaseObject()), r.FilterString())
+	name, org, code := getNameAndOrgFromFilter(string(r.BaseObject()), r.Filter())
 	if code != ldap.LDAPResultSuccess {
 		return nil, code
 	}
@@ -531,8 +552,8 @@ func GetFilteredUsers(m *ldap.Message) (filteredUsers []*object.User, code int) 
 
 // GetFilteredGroups returns the groups of the organization the search is scoped
 // to. The filter itself is applied by matchGroupFilter on each candidate entry.
-func GetFilteredGroups(m *ldap.Message, baseDN string, filterStr string) ([]*object.Group, int) {
-	_, org, code := getNameAndOrgFromFilter(baseDN, filterStr)
+func GetFilteredGroups(m *ldap.Message, baseDN string, filter message.Filter) ([]*object.Group, int) {
+	_, org, code := getNameAndOrgFromFilter(baseDN, filter)
 	if code != ldap.LDAPResultSuccess {
 		return nil, code
 	}
@@ -699,8 +720,20 @@ func getUserPasswordWithType(user *object.User) string {
 	return fmt.Sprintf("{%s}%s", prefix, user.Password)
 }
 
+func getLdapAttributeRelation(attributeName string) (FieldRelation, bool) {
+	if v, ok := ldapAttributesMapping[attributeName]; ok {
+		return v, true
+	}
+	for k, v := range ldapAttributesMapping {
+		if strings.EqualFold(k, attributeName) {
+			return v, true
+		}
+	}
+	return FieldRelation{}, false
+}
+
 func getAttribute(attributeName string, user *object.User) message.AttributeValue {
-	v, ok := ldapAttributesMapping[attributeName]
+	v, ok := getLdapAttributeRelation(attributeName)
 	if !ok {
 		return ""
 	}
@@ -708,7 +741,7 @@ func getAttribute(attributeName string, user *object.User) message.AttributeValu
 }
 
 func getUserFieldFromAttribute(attributeName string) (string, error) {
-	v, ok := ldapAttributesMapping[attributeName]
+	v, ok := getLdapAttributeRelation(attributeName)
 	if !ok {
 		return "", fmt.Errorf("attribute %s not supported", attributeName)
 	}

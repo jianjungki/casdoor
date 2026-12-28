@@ -11,8 +11,11 @@ import {ApplicationBasicTab} from "@/components/application/ApplicationBasicTab"
 import {ApplicationOidcOauthTab} from "@/components/application/ApplicationOidcOauthTab";
 import {ApplicationProvidersTab} from "@/components/application/ApplicationProvidersTab";
 import {ApplicationReverseProxyTab} from "@/components/application/ApplicationReverseProxyTab";
+import {ApplicationFormFillTab} from "@/ee/components/application/ApplicationFormFillTab";
+import {ApplicationProvisioningTab} from "@/ee/components/application/ApplicationProvisioningTab";
 import {ApplicationSamlTab} from "@/components/application/ApplicationSamlTab";
 import {ApplicationSecurityTab} from "@/components/application/ApplicationSecurityTab";
+import {ApplicationStepUpMfaTab} from "@/components/application/ApplicationStepUpMfaTab";
 import {ApplicationUiCustomizationTab} from "@/components/application/ApplicationUiCustomizationTab";
 import type {MenuMode} from "@/components/application/types";
 import {EditPageShell} from "@/components/crud/EditPageShell";
@@ -34,7 +37,9 @@ const TAB_KEYS = [
   "providers",
   "ui-customization",
   "security",
+  "step-up-mfa",
   "reverse-proxy",
+  "provisioning",
 ];
 
 export default function ApplicationEditPage() {
@@ -87,9 +92,9 @@ export default function ApplicationEditPage() {
   }
 
   const idpInitiatedSsoUrl =
-    `${window.location.origin}/login/saml/authorize/${application.owner}/${encodeURIComponent(applicationName)}`;
+    `${Setting.getOriginUrl()}/login/saml/authorize/${application.owner}/${encodeURIComponent(applicationName)}`;
   const samlMetadataUrl =
-    `${window.location.origin}/api/saml/metadata?application=admin/${encodeURIComponent(applicationName)}` +
+    `${Setting.getOriginUrl()}/api/saml/metadata?application=admin/${encodeURIComponent(applicationName)}` +
     `&enablePostBinding=${enableSamlPostBinding}`;
 
   const save = async(exitAfterSave: boolean) => {
@@ -100,8 +105,11 @@ export default function ApplicationEditPage() {
       knownProviders.includes(item.name),
     );
     const signinMethods = (application.signinMethods ?? []).filter((item: any) =>
-      ["Password", "Verification code", "Magic link", "WebAuthn", "LDAP", "Face ID", "Device login", "WeChat"].includes(item.name),
+      ["Password", "Verification code", "Magic link", "WebAuthn", "LDAP", "Face ID", "Device login", "WeChat", "Certificate"].includes(item.name),
     );
+    // a row added but never given a name would show up on the signup page as a text box
+    const signinItems = application.signinItems?.filter((item: any) => !item.name?.startsWith("Please select a signin item"));
+    const signupItems = application.signupItems?.filter((item: any) => !item.name?.startsWith("Please select a signup item"));
 
     // antd trims every custom scope and refuses to save one without a scope name,
     // which is also what the backend's validateCustomScopes() enforces
@@ -116,14 +124,23 @@ export default function ApplicationEditPage() {
       return;
     }
 
+    const providerRows = applicationProviders.map((item: any) => ({
+      ...item,
+      provider: item.provider ?? providerObjs.find((provider: any) => provider.name === item.name),
+    }));
+    const hasSigninMethod = Setting.hasAnySigninMethod({...application, providers: providerRows, signinMethods, signinItems});
+
     const isAdd = mode === "add";
     setSaving(true);
     await submitEdit({
       mode,
-      record: {...Setting.deepCopy(application), providers: applicationProviders, signinMethods, customScopes},
+      record: {...Setting.deepCopy(application), providers: applicationProviders, signinMethods, signinItems, signupItems, customScopes},
       add: (record) => ApplicationBackend.addApplication(record),
       update: (record) => ApplicationBackend.updateApplication("admin", applicationName, record),
       onSaved: () => {
+        if (!hasSigninMethod) {
+          Setting.showMessage("warning", i18next.t("application:No sign-in method is enabled, users will have no way to sign in. Enable one in Signin methods, or turn on Can signin for a provider."));
+        }
         setMode("edit");
         if (exitAfterSave) {
           navigate("/applications");
@@ -179,7 +196,10 @@ export default function ApplicationEditPage() {
           <TabsTrigger value="providers">{i18next.t("application:Providers")}</TabsTrigger>
           <TabsTrigger value="ui-customization">{i18next.t("application:UI Customization")}</TabsTrigger>
           <TabsTrigger value="security">{i18next.t("application:Security")}</TabsTrigger>
+          <TabsTrigger value="step-up-mfa">{i18next.t("application:Step-up MFA")}</TabsTrigger>
           <TabsTrigger value="reverse-proxy">{i18next.t("application:Reverse Proxy")}</TabsTrigger>
+          <TabsTrigger value="form-fill">{i18next.t("application:Form autofill")}</TabsTrigger>
+          <TabsTrigger value="provisioning">{i18next.t("application:Provisioning")}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="basic" className={tabClassName}>
@@ -236,8 +256,20 @@ export default function ApplicationEditPage() {
           />
         </TabsContent>
 
+        <TabsContent value="step-up-mfa" className={tabClassName}>
+          <ApplicationStepUpMfaTab application={application} updateField={updateField} mode={mode} />
+        </TabsContent>
+
         <TabsContent value="reverse-proxy" className={tabClassName}>
           <ApplicationReverseProxyTab application={application} updateField={updateField} certs={certs} />
+        </TabsContent>
+
+        <TabsContent value="form-fill" className={tabClassName}>
+          <ApplicationFormFillTab application={application} updateField={updateField} />
+        </TabsContent>
+
+        <TabsContent value="provisioning" className={tabClassName}>
+          <ApplicationProvisioningTab application={application} updateField={updateField} mode={mode} />
         </TabsContent>
       </Tabs>
     </EditPageShell>

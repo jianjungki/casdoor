@@ -16,8 +16,10 @@ package controllers
 
 import (
 	"encoding/json"
+	"fmt"
 
 	"github.com/beego/beego/v2/core/utils/pagination"
+	"github.com/casdoor/casdoor/conf"
 	"github.com/casdoor/casdoor/idp"
 	"github.com/casdoor/casdoor/object"
 	"github.com/casdoor/casdoor/util"
@@ -51,7 +53,7 @@ func (c *ApiController) GetProviders() {
 			return
 		}
 
-		c.ResponseOk(object.GetMaskedProviders(providers, isMaskEnabled))
+		c.ResponseOk(c.getMaskedProviders(providers, isMaskEnabled))
 	} else {
 		limit := util.ParseInt(limit)
 		count, err := object.GetProviderCount(owner, field, value)
@@ -67,7 +69,7 @@ func (c *ApiController) GetProviders() {
 			return
 		}
 
-		providers := object.GetMaskedProviders(paginationProviders, isMaskEnabled)
+		providers := c.getMaskedProviders(paginationProviders, isMaskEnabled)
 		c.ResponseOk(providers, paginator.Nums())
 	}
 }
@@ -79,6 +81,10 @@ func (c *ApiController) GetProviders() {
 // @Success 200 {array} object.Provider The Response object
 // @router /get-global-providers [get]
 func (c *ApiController) GetGlobalProviders() {
+	if !c.RequireGlobalAdmin() {
+		return
+	}
+
 	limit := c.Ctx.Input.Query("pageSize")
 	page := c.Ctx.Input.Query("p")
 	field := c.Ctx.Input.Query("field")
@@ -98,7 +104,7 @@ func (c *ApiController) GetGlobalProviders() {
 			return
 		}
 
-		c.ResponseOk(object.GetMaskedProviders(globalProviders, isMaskEnabled))
+		c.ResponseOk(c.getMaskedProviders(globalProviders, isMaskEnabled))
 	} else {
 		limit := util.ParseInt(limit)
 		count, err := object.GetGlobalProviderCount(field, value)
@@ -114,7 +120,7 @@ func (c *ApiController) GetGlobalProviders() {
 			return
 		}
 
-		providers := object.GetMaskedProviders(paginationGlobalProviders, isMaskEnabled)
+		providers := c.getMaskedProviders(paginationGlobalProviders, isMaskEnabled)
 		c.ResponseOk(providers, paginator.Nums())
 	}
 }
@@ -139,7 +145,7 @@ func (c *ApiController) GetProvider() {
 		return
 	}
 
-	c.ResponseOk(object.GetMaskedProvider(provider, isMaskEnabled))
+	c.ResponseOk(c.getMaskedProvider(provider, isMaskEnabled))
 }
 
 // GetIdpDiscovery
@@ -150,9 +156,15 @@ func (c *ApiController) GetProvider() {
 // @Success 200 {object} idp.OidcDiscovery The Response object
 // @router /get-idp-discovery [get]
 func (c *ApiController) GetIdpDiscovery() {
+	if _, ok := c.RequireAdmin(); !ok {
+		return
+	}
+
 	issuer := c.Ctx.Input.Query("issuer")
 
-	discovery, err := idp.GetOidcDiscovery(issuer)
+	isGlobalAdmin, user := c.isGlobalAdmin()
+	isTrusted := isGlobalAdmin || (user != nil && !object.IsTenantOwner(user.Owner))
+	discovery, err := idp.GetOidcDiscoveryByAdmin(issuer, isTrusted)
 	if err != nil {
 		c.ResponseError(err.Error())
 		return
@@ -175,6 +187,44 @@ func (c *ApiController) requireProviderPermission(provider *object.Provider) boo
 	return true
 }
 
+func (c *ApiController) requireProviderSavePermission(provider *object.Provider) bool {
+	if !c.requireProviderPermission(provider) {
+		return false
+	}
+
+	isServerLocalLog := provider.Category == "Log" && (provider.Type == "System Log" || provider.Type == "SELinux Log" || provider.Type == "Agent")
+	if isServerLocalLog && !c.IsGlobalAdmin() {
+		c.ResponseError(c.T("auth:Unauthorized operation"))
+		return false
+	}
+
+	return true
+}
+
+func isProviderVisibleToUser(provider *object.Provider, user *object.User) bool {
+	return provider.Owner == "admin" || provider.Owner == user.Owner
+}
+
+func (c *ApiController) getMaskedProviders(providers []*object.Provider, isMaskEnabled bool) []*object.Provider {
+	if isMaskEnabled {
+		return object.GetMaskedProviders(providers, true)
+	}
+
+	isGlobalAdmin, user := c.isGlobalAdmin()
+	for _, provider := range providers {
+		isOwnProvider := isGlobalAdmin || (user != nil && user.IsAdmin && user.Owner == provider.Owner)
+		object.GetMaskedProvider(provider, !isOwnProvider)
+	}
+	return providers
+}
+
+func (c *ApiController) getMaskedProvider(provider *object.Provider, isMaskEnabled bool) *object.Provider {
+	if provider == nil {
+		return nil
+	}
+	return c.getMaskedProviders([]*object.Provider{provider}, isMaskEnabled)[0]
+}
+
 // UpdateProvider
 // @Title UpdateProvider
 // @Tag Provider API
@@ -193,12 +243,24 @@ func (c *ApiController) UpdateProvider() {
 		return
 	}
 
-	ok := c.requireProviderPermission(&provider)
+	ok := c.requireProviderSavePermission(&provider)
 	if !ok {
 		return
 	}
 
-	c.Data["json"] = wrapActionResponse(object.UpdateProvider(id, &provider))
+	if conf.IsDemoDatabase() {
+		oldProvider, err := object.GetProvider(id)
+		if err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
+		if oldProvider != nil && (provider.Host != oldProvider.Host || provider.Endpoint != oldProvider.Endpoint || provider.Type != oldProvider.Type) {
+			c.ResponseError(c.T("general:this operation is not allowed in demo mode"))
+			return
+		}
+	}
+
+	c.Data["json"] = WrapActionResponse(object.UpdateProvider(id, &provider))
 	c.ServeJSON()
 }
 
@@ -229,13 +291,63 @@ func (c *ApiController) AddProvider() {
 		return
 	}
 
-	ok := c.requireProviderPermission(&provider)
+	ok := c.requireProviderSavePermission(&provider)
 	if !ok {
 		return
 	}
 
-	c.Data["json"] = wrapActionResponse(object.AddProvider(&provider))
+	c.Data["json"] = WrapActionResponse(object.AddProvider(&provider))
 	c.ServeJSON()
+}
+
+// CopyProvider
+// @Title CopyProvider
+// @Tag Provider API
+// @Description copy a provider, keeping its secrets, under a new name
+// @Param   id     query    string  true        "The id ( owner/name ) of the provider"
+// @Success 200 {object} object.Provider The Response object
+// @router /copy-provider [post]
+func (c *ApiController) CopyProvider() {
+	id := c.Ctx.Input.Query("id")
+
+	provider, err := object.GetProvider(id)
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+	if provider == nil {
+		c.ResponseError(fmt.Sprintf(c.T("auth:The provider: %s does not exist"), id))
+		return
+	}
+
+	ok := c.requireProviderSavePermission(provider)
+	if !ok {
+		return
+	}
+
+	count, err := object.GetProviderCount("", "", "")
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+
+	err = checkQuotaForProvider(int(count))
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+
+	provider.Name = fmt.Sprintf("%s_%s", provider.Name, util.GetRandomName())
+	provider.CreatedTime = util.GetCurrentTime()
+	provider.DisplayName = fmt.Sprintf("Copy Provider - %s", provider.Name)
+
+	_, err = object.AddProvider(provider)
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+
+	c.ResponseOk(c.getMaskedProvider(provider, true))
 }
 
 // DeleteProvider
@@ -258,6 +370,6 @@ func (c *ApiController) DeleteProvider() {
 		return
 	}
 
-	c.Data["json"] = wrapActionResponse(object.DeleteProvider(&provider))
+	c.Data["json"] = WrapActionResponse(object.DeleteProvider(&provider))
 	c.ServeJSON()
 }

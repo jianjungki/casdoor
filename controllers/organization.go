@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 
 	"github.com/beego/beego/v2/core/utils/pagination"
+	"github.com/casdoor/casdoor/ee"
 	"github.com/casdoor/casdoor/object"
 	"github.com/casdoor/casdoor/util"
 )
@@ -40,7 +41,7 @@ func (c *ApiController) GetOrganizations() {
 	organizationName := c.Ctx.Input.Query("organizationName")
 
 	isGlobalAdmin := c.IsGlobalAdmin()
-	currentUser := c.getCurrentUser()
+	currentUser := c.GetCurrentUser()
 	if !isGlobalAdmin && currentUser == nil {
 		c.ResponseError(c.T("general:Please sign in first"))
 		return
@@ -139,13 +140,37 @@ func (c *ApiController) UpdateOrganization() {
 		return
 	}
 
+	if err = object.CheckPasswordObfuscator(organization.PasswordObfuscatorType, organization.PasswordObfuscatorKey, c.GetAcceptLanguage()); err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+
+	if err = object.CheckOrganizationEdition(&organization); err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+
 	isGlobalAdmin, _ := c.isGlobalAdmin()
 
 	if organization.BalanceCurrency == "" {
 		organization.BalanceCurrency = "USD"
 	}
 
-	c.Data["json"] = wrapActionResponse(object.UpdateOrganization(id, &organization, isGlobalAdmin))
+	oldOrganization, err := object.GetOrganization(id)
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+	if err = c.checkEnterprisePolicyChange(oldOrganization, &organization); err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+
+	affected, err := object.UpdateOrganization(id, &organization, isGlobalAdmin, c.GetAcceptLanguage())
+	if err == nil && affected {
+		ee.AfterEnterprisePolicyChange(oldOrganization, &organization)
+	}
+	c.Data["json"] = WrapActionResponse(affected, err)
 	c.ServeJSON()
 }
 
@@ -180,8 +205,22 @@ func (c *ApiController) AddOrganization() {
 		return
 	}
 
+	if err = object.CheckPasswordObfuscator(organization.PasswordObfuscatorType, organization.PasswordObfuscatorKey, c.GetAcceptLanguage()); err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+
+	if err = object.CheckOrganizationEdition(&organization); err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+
 	if organization.BalanceCurrency == "" {
 		organization.BalanceCurrency = "USD"
+	}
+
+	if isGlobalAdmin, _ := c.isGlobalAdmin(); !isGlobalAdmin {
+		organization.IsTrusted = false
 	}
 
 	if len(organization.AccountItems) == 0 {
@@ -200,7 +239,22 @@ func (c *ApiController) AddOrganization() {
 		organization.Languages = []string{"en", "es", "fr", "de", "ja", "zh", "vi", "pt", "tr", "pl", "uk"}
 	}
 
-	c.Data["json"] = wrapActionResponse(object.AddOrganization(&organization))
+	affected, err := object.AddOrganization(&organization)
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+
+	// an organization without applications cannot take users
+	if affected {
+		err = object.AddDefaultApplication(&organization, c.GetAcceptLanguage())
+		if err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
+	}
+
+	c.Data["json"] = WrapActionResponse(affected)
 	c.ServeJSON()
 }
 
@@ -219,7 +273,7 @@ func (c *ApiController) DeleteOrganization() {
 		return
 	}
 
-	c.Data["json"] = wrapActionResponse(object.DeleteOrganization(&organization))
+	c.Data["json"] = WrapActionResponse(object.DeleteOrganization(&organization))
 	c.ServeJSON()
 }
 

@@ -68,11 +68,19 @@ func (c *McpController) handleAddApplicationTool(id interface{}, args AddApplica
 		return
 	}
 
-	if !c.IsGlobalAdmin() {
-		object.KeepApplicationCustomHtml(&args.Application, nil)
+	if !c.isOrganizationAllowed(args.Application.Organization) {
+		c.SendToolErrorResult(id, "unauthorized operation")
+		return
 	}
 
-	affected, err := object.AddApplication(&args.Application)
+	if !c.IsGlobalAdmin() {
+		if err = object.CheckApplicationCustomHtml(&args.Application, nil); err != nil {
+			c.SendToolErrorResult(id, err.Error())
+			return
+		}
+	}
+
+	affected, err := object.AddApplication(&args.Application, c.GetAcceptLanguage())
 	if err != nil {
 		c.SendToolErrorResult(id, err.Error())
 		return
@@ -99,7 +107,27 @@ func (c *McpController) handleUpdateApplicationTool(id interface{}, args UpdateA
 
 // handleDeleteApplicationTool handles the delete_application MCP tool
 func (c *McpController) handleDeleteApplicationTool(id interface{}, args DeleteApplicationArgs) {
-	affected, err := object.DeleteApplication(&args.Application)
+	// the application is deleted by its ID, the organization given with it or not
+	applicationId := args.GetId()
+	if _, name, err := util.GetOwnerAndNameFromIdWithError(applicationId); err != nil || name == "" {
+		c.SendToolErrorResult(id, "give the ID of the application (e.g., admin/app-example) or the application object with its name")
+		return
+	}
+	application, err := object.GetApplication(applicationId)
+	if err != nil {
+		c.SendToolErrorResult(id, err.Error())
+		return
+	}
+	if application == nil {
+		c.SendToolErrorResult(id, fmt.Sprintf("the application: %s does not exist", applicationId))
+		return
+	}
+	if !c.isOrganizationAllowed(application.Organization) {
+		c.SendToolErrorResult(id, "unauthorized operation")
+		return
+	}
+
+	affected, err := object.DeleteApplication(application)
 	if err != nil {
 		c.SendToolErrorResult(id, err.Error())
 		return

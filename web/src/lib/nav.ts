@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import * as Conf from "@/Conf";
 import * as Setting from "@/lib/setting";
+import {canDelegated, isDelegatedAdmin} from "@/ee/lib/delegated-admin";
 import type {Account} from "@/hooks/use-account";
 
 export interface NavItem {
@@ -30,6 +31,8 @@ export interface NavGroup {
   items: NavItem[];
 }
 
+const EnterpriseOnlyPages = ["/access-reviews", "/privileged-accounts", "/privileged-access", "/compliance", "/mcp-approvals", "/cluster"];
+
 /** The console navigation, mirroring the antd ManagementPage menu. */
 export function getNavGroups(account: Account | null | undefined): NavGroup[] {
   if (!account) {
@@ -47,8 +50,37 @@ export function getNavGroups(account: Account | null | undefined): NavGroup[] {
       {key: "/", label: i18next.t("general:Dashboard")},
       {key: "/shortcuts", label: i18next.t("general:Shortcuts")},
       {key: "/apps", label: i18next.t("general:Apps")},
+      ...(Setting.isLocalAdminUser(account) && !Conf.isUpgradeHidden("Commercial")
+        ? [{key: "/editions", label: i18next.t("edition:Editions and features")}]
+        : []),
+      ...(account.pendingAccessReviews > 0 ? [{key: "/my-access-reviews", label: i18next.t("enterprise:My access reviews")}] : []),
+      ...(account.organization?.deviceTrust?.mode ? [{key: "/device-enroll", label: i18next.t("device:My devices")}] : []),
     ],
   });
+
+  // a delegated admin is offered only the pages of what they administer
+  if (isDelegatedAdmin(account)) {
+    groups.push({
+      key: "/orgs",
+      label: i18next.t("general:User Management"),
+      icon: LayoutGrid,
+      to: "/users",
+      items: [
+        {key: "/groups", label: i18next.t("general:Groups")},
+        {key: "/users", label: i18next.t("general:Users")},
+      ],
+    });
+    if (canDelegated(account, "applications")) {
+      groups.push({
+        key: "/identity",
+        label: i18next.t("general:Identity"),
+        icon: Lock,
+        to: "/applications",
+        items: [{key: "/applications", label: i18next.t("general:Applications")}],
+      });
+    }
+    return groups;
+  }
 
   groups.push({
     key: "/orgs",
@@ -71,8 +103,13 @@ export function getNavGroups(account: Account | null | undefined): NavGroup[] {
     items: [
       {key: "/applications", label: i18next.t("general:Applications")},
       {key: "/providers", label: i18next.t("application:Providers")},
+      {key: "/flows", label: i18next.t("flow:Flows")},
+      {key: "/devices", label: i18next.t("device:Devices")},
+      {key: "/marketplace", label: i18next.t("general:Marketplace")},
+      {key: "/integrations", label: i18next.t("general:Integrations")},
       {key: "/resources", label: i18next.t("general:Resources")},
       {key: "/certs", label: i18next.t("general:Certs")},
+      {key: "/crypto-inventory", label: i18next.t("cert:Crypto inventory")},
       {key: "/keys", label: i18next.t("general:Keys")},
     ],
   });
@@ -85,12 +122,15 @@ export function getNavGroups(account: Account | null | undefined): NavGroup[] {
     items: [
       {key: "/roles", label: i18next.t("general:Roles")},
       {key: "/permissions", label: i18next.t("general:Permissions")},
+      {key: "/access-reviews", label: i18next.t("edition:Access reviews")},
       {key: "/models", label: i18next.t("general:Models")},
       {key: "/adapters", label: i18next.t("general:Adapters")},
       {key: "/enforcers", label: i18next.t("general:Enforcers")},
+      {key: "/privileged-accounts", label: i18next.t("pam:Privileged accounts")},
+      {key: "/privileged-access", label: i18next.t("pam:Privileged access")},
     ].filter(
       (item) =>
-        Setting.isLocalAdminUser(account) || !["/models", "/adapters", "/enforcers"].includes(item.key),
+        Setting.isLocalAdminUser(account) || !["/access-reviews", "/models", "/adapters", "/enforcers", "/privileged-accounts"].includes(item.key),
     ),
   });
 
@@ -101,7 +141,12 @@ export function getNavGroups(account: Account | null | undefined): NavGroup[] {
     to: "/sites",
     items: [
       {key: "/agents", label: i18next.t("general:Agents")},
+      {key: "/agent-connections", label: i18next.t("general:AI Connections")},
+      {key: "/ssf-streams", label: i18next.t("general:SSF Streams")},
+      {key: "/ssf-receivers", label: i18next.t("general:SSF Receivers")},
       {key: "/servers", label: i18next.t("general:MCP Servers")},
+      {key: "/mcp-approvals", label: i18next.t("server:Tool call approvals")},
+      {key: "/agent-changes", label: i18next.t("server:Agent changes")},
       {key: "/server-store", label: i18next.t("general:MCP Store")},
       {key: "/entries", label: i18next.t("general:Entries")},
       {key: "/sites", label: i18next.t("general:Sites")},
@@ -117,6 +162,8 @@ export function getNavGroups(account: Account | null | undefined): NavGroup[] {
     items: [
       {key: "/sessions", label: i18next.t("general:Sessions")},
       {key: "/records", label: i18next.t("general:Records")},
+      {key: "/signin-risks", label: i18next.t("enterprise:Sign-in risks")},
+      {key: "/compliance", label: i18next.t("general:Compliance")},
       {key: "/tokens", label: i18next.t("general:Tokens")},
       {key: "/verifications", label: i18next.t("general:Verifications")},
     ],
@@ -143,20 +190,26 @@ export function getNavGroups(account: Account | null | undefined): NavGroup[] {
 
   const adminItems: NavItem[] = [];
   if (Setting.isAdminUser(account)) {
-    adminItems.push({key: "/sysinfo", label: i18next.t("general:System Info")});
+    adminItems.push(
+      {key: "/sysinfo", label: i18next.t("general:System Info")},
+      {key: "/cluster", label: i18next.t("system:Cluster")},
+      {key: "/settings", label: i18next.t("general:Global Settings")},
+    );
   }
   adminItems.push(
     {key: "/forms", label: i18next.t("general:Forms")},
     {key: "/syncers", label: i18next.t("general:Syncers")},
+    {key: "/migrations", label: i18next.t("general:Migrations")},
     {key: "/webhooks", label: i18next.t("general:Webhooks")},
     {key: "/webhook-events", label: i18next.t("general:Webhook Events")},
     {key: "/tickets", label: i18next.t("general:Tickets")},
   );
   if (Setting.isAdminUser(account)) {
+    adminItems.push({key: "/radius-clients", label: i18next.t("general:RADIUS Clients")});
     adminItems.push({
       key: "/swagger",
       label: i18next.t("general:Swagger"),
-      href: Setting.isLocalhost() ? `${Setting.getFullServerUrl()}/swagger` : "/swagger",
+      href: Setting.isLocalhost() ? `${Setting.getFullServerUrl()}/swagger` : Setting.withBasePath("/swagger"),
     });
   }
 
@@ -167,6 +220,13 @@ export function getNavGroups(account: Account | null | undefined): NavGroup[] {
     to: Setting.isAdminUser(account) ? "/sysinfo" : "/syncers",
     items: adminItems,
   });
+
+  // an on-premise license is not offered the pages that only the enterprise edition has
+  if (Conf.isUpgradeHidden("Enterprise")) {
+    for (const group of groups) {
+      group.items = group.items.filter((item) => !EnterpriseOnlyPages.includes(item.key));
+    }
+  }
 
   return applyNavItems(groups, account);
 }

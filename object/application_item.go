@@ -99,7 +99,11 @@ func (application *Application) GetProviderByCategoryAndRule(category string, me
 }
 
 func (application *Application) GetEmailProvider(method string) (*Provider, error) {
-	return application.GetProviderByCategoryAndRule("Email", method, "All")
+	provider, err := application.GetProviderByCategoryAndRule("Email", method, "All")
+	if err != nil || provider != nil {
+		return provider, err
+	}
+	return GetDefaultEmailProvider()
 }
 
 func (application *Application) GetSmsProvider(method string, countryCode string) (*Provider, error) {
@@ -107,7 +111,11 @@ func (application *Application) GetSmsProvider(method string, countryCode string
 }
 
 func (application *Application) GetStorageProvider() (*Provider, error) {
-	return application.GetProviderByCategory("Storage")
+	provider, err := application.GetProviderByCategory("Storage")
+	if err != nil || provider != nil {
+		return provider, err
+	}
+	return GetDefaultStorageProvider()
 }
 
 func (application *Application) getSignupItem(itemName string) *SignupItem {

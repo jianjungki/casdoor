@@ -8,7 +8,7 @@ has extraVolume and extraVolumeMounts:
         app.kubernetes.io/managed-by: Helm
         app.kubernetes.io/name: casdoor
         app.kubernetes.io/version: 1.2.3
-        helm.sh/chart: casdoor-helm-charts-1.0.0
+        helm.sh/chart: casdoor-1.0.0
       name: RELEASE-NAME-casdoor
     spec:
       replicas: 1
@@ -31,20 +31,36 @@ has extraVolume and extraVolumeMounts:
               image: casbin/casdoor:1.2.3
               imagePullPolicy: IfNotPresent
               livenessProbe:
+                failureThreshold: 3
                 httpGet:
-                  path: /
+                  path: /api/health
                   port: http
-              name: casdoor-helm-charts
+                initialDelaySeconds: 0
+                periodSeconds: 10
+                timeoutSeconds: 5
+              name: casdoor
               ports:
                 - containerPort: 8000
                   name: http
                   protocol: TCP
               readinessProbe:
+                failureThreshold: 3
                 httpGet:
-                  path: /
+                  path: /api/health
                   port: http
+                initialDelaySeconds: 0
+                periodSeconds: 10
+                timeoutSeconds: 5
               resources: {}
               securityContext: {}
+              startupProbe:
+                failureThreshold: 30
+                httpGet:
+                  path: /api/health
+                  port: http
+                initialDelaySeconds: 0
+                periodSeconds: 10
+                timeoutSeconds: 5
               volumeMounts:
                 - mountPath: /conf
                   name: config-volume
@@ -74,7 +90,7 @@ manifest should match snapshot:
         app.kubernetes.io/managed-by: Helm
         app.kubernetes.io/name: casdoor
         app.kubernetes.io/version: 1.2.3
-        helm.sh/chart: casdoor-helm-charts-1.0.0
+        helm.sh/chart: casdoor-1.0.0
       name: RELEASE-NAME-casdoor
     spec:
       replicas: 1
@@ -97,20 +113,36 @@ manifest should match snapshot:
               image: casbin/casdoor:1.2.3
               imagePullPolicy: IfNotPresent
               livenessProbe:
+                failureThreshold: 3
                 httpGet:
-                  path: /
+                  path: /api/health
                   port: http
-              name: casdoor-helm-charts
+                initialDelaySeconds: 0
+                periodSeconds: 10
+                timeoutSeconds: 5
+              name: casdoor
               ports:
                 - containerPort: 8000
                   name: http
                   protocol: TCP
               readinessProbe:
+                failureThreshold: 3
                 httpGet:
-                  path: /
+                  path: /api/health
                   port: http
+                initialDelaySeconds: 0
+                periodSeconds: 10
+                timeoutSeconds: 5
               resources: {}
               securityContext: {}
+              startupProbe:
+                failureThreshold: 30
+                httpGet:
+                  path: /api/health
+                  port: http
+                initialDelaySeconds: 0
+                periodSeconds: 10
+                timeoutSeconds: 5
               volumeMounts:
                 - mountPath: /conf
                   name: config-volume

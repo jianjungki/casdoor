@@ -1,20 +1,20 @@
 import * as React from "react";
 import i18next from "i18next";
-import {Link, useNavigate, useParams, useSearchParams} from "react-router-dom";
+import {Link, useLocation, useNavigate, useParams, useSearchParams} from "react-router-dom";
 import {Alert, AlertDescription} from "@/components/ui/alert";
 import {Button} from "@/components/ui/button";
 import {Checkbox} from "@/components/ui/checkbox";
 import {Input} from "@/components/ui/input";
 import {Label} from "@/components/ui/label";
 import {CountryCodeSelect} from "@/components/common/CountryCodeSelect";
-import {Loading} from "@/components/common/Loading";
 import {MultiSelect} from "@/components/common/MultiSelect";
 import {PasswordInput} from "@/components/common/PasswordInput";
 import {SearchableSelect} from "@/components/common/SearchableSelect";
 import {RegionSelect} from "@/components/common/RegionSelect";
 import {CustomHtml, CustomStyle} from "@/components/common/CustomHtml";
-import {AuthDivider, AuthLayout} from "@/components/auth/AuthLayout";
-import {AgreementCheckbox, getAgreementDefaultValue} from "@/components/auth/AgreementModal";
+import {isTrustedApplication} from "@/lib/custom-html";
+import {AuthDivider, AuthLayout, AuthLoading} from "@/components/auth/AuthLayout";
+import {AgreementCheckbox, getAgreementDefaultValue, hasAgreementDoc} from "@/components/auth/AgreementModal";
 import {ProviderButtons, getVisibleProviders} from "@/components/auth/ProviderButtons";
 import {SendCodeInput} from "@/components/auth/SendCodeInput";
 import {CaptchaModal} from "@/components/common/CaptchaModal";
@@ -36,7 +36,7 @@ const SIMPLE_TEXT_ITEMS: Record<string, string> = {
   "ID card": "user:ID card",
   "Real name": "application:Real name",
   "Bio": "user:Bio",
-  "Tag": "user:Tag",
+  "Tag": "general:Tag",
   "Education": "user:Education",
   "Gender": "user:Gender",
   "First name": "general:First name",
@@ -60,28 +60,36 @@ function fieldClass(field: string): string {
 export default function SignupPage({application: applicationProp}: {application?: any} = {}) {
   const params = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const [searchParams] = useSearchParams();
   const {reload} = useAccount();
+  // the email or phone a verification-code sign-in already proved, with that code
+  const verifiedAddress = (location.state as any)?.verifiedAddress as
+    {type: "email" | "phone"; dest: string; countryCode: string; code: string} | undefined;
 
   const [application, setApplication] = React.useState<any>(undefined);
   const [msg, setMsg] = React.useState<string | null>(null);
   const [values, setValues] = React.useState<Record<string, any>>({});
-  const [agreed, setAgreed] = React.useState(false);
+  const [agreed, setAgreed] = React.useState(true);
   const [errors, setErrors] = React.useState<Record<string, string>>({});
   const [loading, setLoading] = React.useState(false);
   const [captchaVisible, setCaptchaVisible] = React.useState(false);
   const [pendingValues, setPendingValues] = React.useState<any>(null);
-  const [emailOrPhoneMode, setEmailOrPhoneMode] = React.useState("");
+  const [emailOrPhoneMode, setEmailOrPhoneMode] = React.useState(
+    verifiedAddress ? (verifiedAddress.type === "email" ? "Email" : "Phone") : "",
+  );
   const [invitation, setInvitation] = React.useState<any>(undefined);
   const [passwordFocused, setPasswordFocused] = React.useState(false);
   const [userLang, setUserLang] = React.useState("");
 
   const applicationName = params.applicationName ?? authConfig.appName;
 
+  React.useEffect(() => Setting.onPageRestored(() => setLoading(false)), []);
+
   React.useEffect(() => {
     if (applicationProp) {
       setApplication(applicationProp);
-      setAgreed(getAgreementDefaultValue(applicationProp));
+      setAgreed(getAgreementDefaultValue(applicationProp.signupItems));
       setValues((prev) => ({
         ...prev,
         application: applicationProp.name,
@@ -92,19 +100,19 @@ export default function SignupPage({application: applicationProp}: {application?
     }
 
     const oAuthParams = Util.getOAuthGetParameters();
-    if (oAuthParams) {
-      // the OAuth params live on the signin path, remember it to get back there after the signup
-      const signinUrl = window.location.pathname.replace("/signup/oauth/authorize", "/login/oauth/authorize");
-      sessionStorage.setItem("signinUrl", signinUrl + window.location.search);
-    }
     const load = oAuthParams
       ? AuthBackend.getApplicationLogin(oAuthParams)
       : ApplicationBackend.getApplication("admin", applicationName);
     load
       .then((res: any) => {
         if (res.status === "ok" && res.data) {
+          if (oAuthParams) {
+            // the OAuth params live on the signin path, remember it to get back there after the signup
+            const signinUrl = Setting.getRoutePath().replace("/signup/oauth/authorize", "/login/oauth/authorize");
+            Setting.storeSigninUrl(res.data, signinUrl + window.location.search);
+          }
           setApplication(res.data);
-          setAgreed(getAgreementDefaultValue(res.data));
+          setAgreed(getAgreementDefaultValue(res.data.signupItems));
           const invitationCode = searchParams.get("invitationCode") ?? "";
           setValues((prev) => ({
             ...prev,
@@ -117,7 +125,7 @@ export default function SignupPage({application: applicationProp}: {application?
           }));
           // an invitation can pin the username, email or phone the account must be created with
           if (invitationCode !== "") {
-            InvitationBackend.getInvitationCodeInfo(invitationCode, `admin/${res.data.name}`).then((infoRes: any) => {
+            InvitationBackend.getInvitationCodeInfo(invitationCode, Setting.getApplicationName(res.data)).then((infoRes: any) => {
               if (infoRes.status === "error") {
                 Setting.showMessage("error", infoRes.msg);
                 return;
@@ -145,18 +153,42 @@ export default function SignupPage({application: applicationProp}: {application?
 
   const signupItems = (application?.signupItems ?? []) as any[];
   const languagesItem = signupItems.find((item: any) => item.name === "Languages");
+  // an application that lists no Logo item keeps the logo
+  const hideLogo = signupItems.find((item: any) => item.name === "Logo")?.visible === false;
   const languages = application?.organizationObj?.languages as string[] | undefined;
   // an organization that offers a single language forces it rather than offering a choice
   const forcedLanguage =
-    (!languagesItem || languagesItem.visible) && languages && languages.length <= 1
-      ? (languages.length === 1 ? languages[0] : "en")
-      : "";
+    (!languagesItem || languagesItem.visible) && languages?.length === 1 ? languages[0] : "";
 
   React.useEffect(() => {
     if (forcedLanguage !== "" && Setting.getLanguage() !== forcedLanguage) {
       Setting.setLanguage(forcedLanguage);
     }
   }, [forcedLanguage]);
+
+  React.useEffect(() => {
+    if (!application || !verifiedAddress) {
+      return;
+    }
+    setValues((prev) => ({
+      ...prev,
+      ...(verifiedAddress.type === "email"
+        ? {email: verifiedAddress.dest, emailCode: verifiedAddress.code}
+        : {phone: verifiedAddress.dest, countryCode: verifiedAddress.countryCode, phoneCode: verifiedAddress.code}),
+    }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [application]);
+
+  /** The email or phone the sign-in proved, shown instead of its field and code. */
+  const renderVerifiedAddress = (item: any, field: "email" | "phone", defaultLabel: string) => (
+    <div key={`${item.name}-${field}`} className={`signup-${field} signup-verified-address space-y-2`}>
+      {renderLabel(item.label || defaultLabel, item.required)}
+      <div className="flex h-9 items-center justify-between gap-3 rounded-md border bg-muted/40 px-3 text-sm">
+        <span className="truncate">{values[field] ?? verifiedAddress?.dest}</span>
+        <span className="shrink-0 text-xs text-muted-foreground">{i18next.t("user:Verified")}</span>
+      </div>
+    </div>
+  );
 
   const set = (key: string, value: any) => {
     setValues((prev) => ({...prev, [key]: value}));
@@ -176,7 +208,7 @@ export default function SignupPage({application: applicationProp}: {application?
   );
 
   if (application === undefined) {
-    return <Loading className="min-h-screen" />;
+    return <AuthLoading preview={!!applicationProp} />;
   }
 
   if (application === null) {
@@ -189,11 +221,12 @@ export default function SignupPage({application: applicationProp}: {application?
     );
   }
 
-  const signinLink = Setting.getStoredSigninUrl() || Setting.getLoginLink(application) || "/login";
+  const signinLink = Setting.getStoredSigninUrl(application) || Setting.getLoginLink(application) || "/login";
 
-  if (!application.enableSignUp) {
+  // without self signup, only an invitation link opens the signup form
+  if (!Setting.isSignupAllowed(application) || (application.disableSelfSignup && !values.invitationCode)) {
     return (
-      <AuthLayout preview={!!applicationProp} application={application}>
+      <AuthLayout preview={!!applicationProp} application={application} hideLogo={hideLogo}>
         <div className="space-y-4">
           <Alert variant="warning">
             <AlertDescription>{i18next.t("application:The application does not allow to sign up new account")}</AlertDescription>
@@ -208,6 +241,11 @@ export default function SignupPage({application: applicationProp}: {application?
 
   const captchaProvider = getCaptchaProvider(application);
   const items = signupItems.filter((item: any) => item.visible);
+  // the address a verification-code sign-in proved leads the form, the other items keep their order
+  const isVerifiedItem = (item: any) => !!verifiedAddress && (
+    item.name === (verifiedAddress.type === "email" ? "Email" : "Phone") || item.name === "Email or Phone" || item.name === "Phone or Email"
+  );
+  const shownItems = verifiedAddress ? [...items.filter(isVerifiedItem), ...items.filter((item: any) => !isVerifiedItem(item))] : items;
   // "First, last" splits the display name into two fields, which then replace the
   // separate First name / Last name items; Chinese names are not split
   const splitDisplayName =
@@ -317,7 +355,7 @@ export default function SignupPage({application: applicationProp}: {application?
         if (oAuthParams && typeof res.data === "string" && !res.data.includes("/")) {
           const redirectUrl = `${oAuthParams.redirectUri}${
             oAuthParams.redirectUri.includes("?") ? "&" : "?"
-          }code=${encodeURIComponent(res.data)}&state=${encodeURIComponent(oAuthParams.state)}`;
+          }code=${encodeURIComponent(res.data)}&state=${encodeURIComponent(oAuthParams.state)}${Setting.getOAuthIssuerParam()}`;
           Setting.goToLink(redirectUrl);
           return;
         }
@@ -330,6 +368,16 @@ export default function SignupPage({application: applicationProp}: {application?
         if (typeof res.data === "string") {
           username = res.data.split("/")[1];
         }
+        if (res.data2 === "pending-approval") {
+          navigate(`/result/${application.name}`, {state: {username, pendingApproval: true}});
+          return;
+        }
+        // the new user is signed in but owes a required MFA setup or a new password first:
+        // the sign-in page takes over from there and then finishes the OAuth request
+        if (oAuthParams && res.data2 === "signin-pending") {
+          Setting.goToLink(Setting.getStoredSigninUrl(application) || Setting.getLoginLink(application));
+          return;
+        }
         const path = getResultPath(payload, username);
         // the prompt page renders the signed-in account, so it has to be loaded first
         if (Setting.hasPromptPage(application) && (!payload.plan || !payload.pricing)) {
@@ -338,10 +386,15 @@ export default function SignupPage({application: applicationProp}: {application?
         }
         navigate(path, {state: {username}});
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        // the spinner stays on while the browser leaves for the application
+        if (!Setting.isLeavingPage()) {
+          setLoading(false);
+        }
+      });
   };
 
-  const renderEmail = (item: any) => (
+  const renderEmail = (item: any) => verifiedAddress?.type === "email" ? renderVerifiedAddress(item, "email", i18next.t("general:Email")) : (
     <React.Fragment key={`${item.name}-email`}>
       <div className="signup-email space-y-2">
         {renderLabel(item.label || i18next.t("general:Email"), item.required, "email")}
@@ -378,7 +431,7 @@ export default function SignupPage({application: applicationProp}: {application?
     </React.Fragment>
   );
 
-  const renderPhone = (item: any) => (
+  const renderPhone = (item: any) => verifiedAddress?.type === "phone" ? renderVerifiedAddress(item, "phone", i18next.t("general:Phone")) : (
     <React.Fragment key={`${item.name}-phone`}>
       <div className="signup-phone space-y-2">
         {renderLabel(item.label || i18next.t("general:Phone"), item.required, "phone")}
@@ -473,7 +526,7 @@ export default function SignupPage({application: applicationProp}: {application?
   const renderItem = (item: any) => {
     if (Setting.isCustomFormItem(item)) {
       // a "Text N" item is raw HTML, kept in the label by the application editor
-      return <CustomHtml key={item.name} html={item.label} />;
+      return <CustomHtml key={item.name} html={item.label} trusted={isTrustedApplication(application)} className="text-center" />;
     }
 
     switch (item.name) {
@@ -514,6 +567,10 @@ export default function SignupPage({application: applicationProp}: {application?
     case "Phone or Email": {
       const mode = emailOrPhoneMode || (item.name === "Email or Phone" ? "Email" : "Phone");
       const choices = item.name === "Email or Phone" ? ["Email", "Phone"] : ["Phone", "Email"];
+      // the address the sign-in proved decides the choice
+      if (verifiedAddress) {
+        return mode === "Email" ? renderEmail(item) : renderPhone(item);
+      }
       return (
         <React.Fragment key={item.name}>
           <div className="signup-email-or-phone grid grid-cols-2 gap-1 rounded-lg bg-muted p-1">
@@ -571,8 +628,8 @@ export default function SignupPage({application: applicationProp}: {application?
         disabled: invitation !== undefined,
       });
     case "Agreement":
-      // the application's own terms document opens in a dialog, as in the antd page
-      if (application.termsOfUse) {
+      // the application's own terms and privacy documents open in a dialog, as in the antd page
+      if (hasAgreementDoc(application)) {
         return (
           <div key={item.name} className="login-agreement">
             <AgreementCheckbox application={application} checked={agreed} onChange={setAgreed} />
@@ -616,6 +673,7 @@ export default function SignupPage({application: applicationProp}: {application?
         </Button>
       );
     case "ID":
+    case "Logo":
     case "Languages":
       return null;
     default: {
@@ -654,7 +712,7 @@ export default function SignupPage({application: applicationProp}: {application?
 
   // The whole page can be replaced by the application's own markup.
   if (application.signupHtml) {
-    return <CustomHtml html={application.signupHtml} />;
+    return <CustomHtml html={application.signupHtml} trusted={isTrustedApplication(application)} />;
   }
 
   // an application that lists no signup button at all still gets the default one
@@ -665,6 +723,7 @@ export default function SignupPage({application: applicationProp}: {application?
       preview={!!applicationProp}
       application={application}
       wide
+      hideLogo={hideLogo}
       hideLanguages={(languagesItem && !languagesItem.visible) || forcedLanguage !== ""}
       onLanguageChange={(key) => {
         setUserLang(key);
@@ -690,7 +749,7 @@ export default function SignupPage({application: applicationProp}: {application?
         {signupItems.map((item: any) => (
           <CustomStyle key={`css-${item.name}`} css={item.customCss} />
         ))}
-        {items.map(renderItem)}
+        {shownItems.map(renderItem)}
         {hasSignupButtonItem ? null : (
           <Button type="submit" className="signup-button w-full" loading={loading}>
             {i18next.t("account:Sign Up")}

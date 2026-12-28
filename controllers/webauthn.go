@@ -40,7 +40,7 @@ func (c *ApiController) WebAuthnSignupBegin() {
 		return
 	}
 
-	user := c.getCurrentUser()
+	user := c.GetCurrentUser()
 	if user == nil {
 		c.ResponseError(c.T("general:Please login first"))
 		return
@@ -83,7 +83,7 @@ func (c *ApiController) WebAuthnSignupFinish() {
 		return
 	}
 
-	user := c.getCurrentUser()
+	user := c.GetCurrentUser()
 	if user == nil {
 		c.ResponseError(c.T("general:Please login first"))
 		return
@@ -94,6 +94,7 @@ func (c *ApiController) WebAuthnSignupFinish() {
 		c.ResponseError(c.T("webauthn:Please call WebAuthnSigninBegin first"))
 		return
 	}
+	c.DelSession("registration")
 	c.Ctx.Request.Body = io.NopCloser(bytes.NewBuffer(c.Ctx.Input.RequestBody))
 
 	credential, err := webauthnObj.FinishRegistration(user, sessionData, c.Ctx.Request)
@@ -133,7 +134,7 @@ func (c *ApiController) WebAuthnSigninBegin() {
 	var sessionData *webauthn.SessionData
 
 	if userName == "" {
-		options, sessionData, err = webauthnObj.BeginDiscoverableLogin()
+		options, sessionData, err = webauthnObj.BeginDiscoverableLogin(webauthn.WithUserVerification(protocol.VerificationRequired))
 	} else {
 		var user *object.User
 		user, err = object.GetUserByFields(userOwner, userName)
@@ -151,7 +152,7 @@ func (c *ApiController) WebAuthnSigninBegin() {
 			return
 		}
 
-		options, sessionData, err = webauthnObj.BeginLogin(user)
+		options, sessionData, err = webauthnObj.BeginLogin(user, webauthn.WithUserVerification(protocol.VerificationRequired))
 	}
 
 	if err != nil {
@@ -185,9 +186,11 @@ func (c *ApiController) WebAuthnSigninFinish() {
 		c.ResponseError(c.T("webauthn:Please call WebAuthnSigninBegin first"))
 		return
 	}
+	c.DelSession("authentication")
 	c.Ctx.Request.Body = io.NopCloser(bytes.NewBuffer(c.Ctx.Input.RequestBody))
 
 	var user *object.User
+	var credential *webauthn.Credential
 	if sessionData.UserID != nil {
 		userId := string(sessionData.UserID)
 		user, err = object.GetUser(userId)
@@ -196,7 +199,7 @@ func (c *ApiController) WebAuthnSigninFinish() {
 			return
 		}
 
-		_, err = webauthnObj.FinishLogin(user, sessionData, c.Ctx.Request)
+		credential, err = webauthnObj.FinishLogin(user, sessionData, c.Ctx.Request)
 	} else {
 		handler := func(rawID, userHandle []byte) (webauthn.User, error) {
 			user, err = object.GetUserByWebauthID(base64.StdEncoding.EncodeToString(rawID))
@@ -206,23 +209,15 @@ func (c *ApiController) WebAuthnSigninFinish() {
 			return user, nil
 		}
 
-		_, err = webauthnObj.FinishDiscoverableLogin(handler, sessionData, c.Ctx.Request)
+		credential, err = webauthnObj.FinishDiscoverableLogin(handler, sessionData, c.Ctx.Request)
 	}
 
 	if err != nil {
 		c.ResponseError(err.Error())
 		return
 	}
-	c.SetSessionUsername(user.GetId())
-	util.LogInfo(c.Ctx, "API: [%s] signed in", user.GetId())
 
-	var application *object.Application
-
-	if clientId != "" && (responseType == ResponseTypeCode) {
-		application, err = object.GetApplicationByClientId(clientId)
-	} else {
-		application, err = object.GetApplicationByUser(user)
-	}
+	application, err := getWebAuthnSigninApplication(clientId, responseType, c.Ctx.Input.Query("application"), user)
 	if err != nil {
 		c.ResponseError(err.Error())
 		return
@@ -231,10 +226,58 @@ func (c *ApiController) WebAuthnSigninFinish() {
 		c.ResponseError(c.T("check:Application does not exist"))
 		return
 	}
+	if !application.IsWebAuthnEnabled() {
+		c.ResponseError(c.T("auth:The login method: login with WebAuthn is not enabled for the application"))
+		return
+	}
+
+	c.addAuthMethods("hwk")
+	if credential.Flags.UserVerified {
+		// the authenticator verified the user (PIN or biometrics) on top of possessing the key
+		c.addAuthMethods("mfa")
+	}
+	if !credential.Flags.UserVerified && c.checkWebAuthnSigninMfa(user) {
+		return
+	}
 
 	var authForm form.AuthForm
 	authForm.Type = responseType
+	if responseType == ResponseTypeSaml {
+		authForm.SamlRequest = c.Ctx.Input.Query("samlRequest")
+	}
 	resp := c.HandleLoggedIn(application, user, &authForm)
+	if resp == nil {
+		return
+	}
+	if resp.Status == "ok" {
+		c.SetSessionUsername(user.GetId())
+		util.LogInfo(c.Ctx, "API: [%s] signed in", user.GetId())
+	}
 	c.Data["json"] = resp
 	c.ServeJSON()
+}
+
+func getWebAuthnSigninApplication(clientId string, responseType string, applicationName string, user *object.User) (*object.Application, error) {
+	if clientId != "" && responseType == ResponseTypeCode {
+		application, err := object.GetApplicationByClientId(clientId)
+		if err != nil {
+			return nil, err
+		}
+		// the shared application of a URL client_id checks the sign-in methods of the organization the user signs in to
+		return object.GetSigninApplicationOfOrganization(application, object.GetCimdOrganization(clientId, user))
+	}
+	if applicationName != "" {
+		return object.GetApplication(util.GetId("admin", applicationName))
+	}
+	return object.GetApplicationByUser(user)
+}
+
+func (c *ApiController) checkWebAuthnSigninMfa(user *object.User) bool {
+	organization, err := object.GetOrganizationByUser(user)
+	if err != nil {
+		c.ResponseError(err.Error())
+		return true
+	}
+
+	return checkMfaEnable(c, user, organization, "")
 }

@@ -15,9 +15,13 @@
 package object
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
 	"regexp"
 	"strings"
 
@@ -27,9 +31,24 @@ import (
 )
 
 var (
-	logPostOnly   bool
-	passwordRegex *regexp.Regexp
+	logPostOnly          bool
+	secretJsonRegex      *regexp.Regexp
+	secretFormRegex      *regexp.Regexp
+	secretMultipartRegex *regexp.Regexp
 )
+
+var secretRecordKeys = []string{
+	"password", "oldPassword", "newPassword", "masterPassword", "defaultPassword", "passwordSalt", "passwordObfuscatorKey",
+	"clientSecret", "client_secret", "clientSecret2", "accessSecret", "secret", "secretKey", "privateKey", "sslKey", "kerberosKeytab",
+	"token", "accessToken", "access_token", "refreshToken", "refresh_token", "idToken", "id_token", "registrationAccessToken",
+	"originalToken", "originalRefreshToken", "totpSecret", "masterVerificationCode",
+	"code_verifier", "passcode", "recoveryCode", "recoveryCodes", "ticket",
+}
+
+// secretRecordKeyPatterns match the per-provider OAuth tokens kept in a user's properties
+var secretRecordKeyPatterns = []string{`oauth_[^"&=]*_(?:accessToken|refreshToken)`}
+
+var secretRecordQueries = append([]string{"id_token_hint"}, secretRecordKeys...)
 
 // alwaysLoggedActions lists the actions that are always recorded, even for GET
 // requests when "logPostOnly" is enabled. These endpoints accept GET by design
@@ -39,11 +58,19 @@ var (
 var alwaysLoggedActions = map[string]bool{
 	"logout":     true,
 	"sso-logout": true,
+	// handing out the password of a managed account
+	"get-form-fill-account": true,
+	// handing out the password of a privileged account
+	"reveal-privileged-password": true,
 }
 
 func init() {
 	logPostOnly = conf.GetConfigBool("logPostOnly")
-	passwordRegex = regexp.MustCompile("\"password\":\"([^\"]*?)\"")
+	keys := strings.Join(append(append([]string{}, secretRecordKeys...), secretRecordKeyPatterns...), "|")
+	jsonString := `"(?:[^"\\]|\\.)*"`
+	secretJsonRegex = regexp.MustCompile(`(?i)"(` + keys + `)"\s*:\s*(?:` + jsonString + `|\[(?:` + jsonString + `|[^\]"])*\])`)
+	secretFormRegex = regexp.MustCompile(`(?i)(^|&)(` + keys + `)=[^&]*`)
+	secretMultipartRegex = regexp.MustCompile(`(?i)(name="(?:` + keys + `)"\r?\n\r?\n)[^\r\n]*`)
 }
 
 type Record struct {
@@ -68,6 +95,10 @@ type Record struct {
 	Detail string `xorm:"varchar(100)" json:"detail"`
 
 	IsTriggered bool `json:"isTriggered"`
+
+	// the hash chain of an organization with tamper-proof records, see record_chain.go
+	PrevHash string `xorm:"varchar(100)" json:"prevHash"`
+	Hash     string `xorm:"varchar(100)" json:"hash"`
 }
 
 type Response struct {
@@ -77,8 +108,45 @@ type Response struct {
 	Data interface{} `json:"data"`
 }
 
-func maskPassword(recordString string) string {
-	return passwordRegex.ReplaceAllString(recordString, "\"password\":\"***\"")
+func maskSecrets(recordString string) string {
+	recordString = secretJsonRegex.ReplaceAllString(recordString, `"$1":"***"`)
+	recordString = secretFormRegex.ReplaceAllString(recordString, "${1}${2}=***")
+	return secretMultipartRegex.ReplaceAllString(recordString, "${1}***")
+}
+
+// summarizeMultipartBody keeps the form fields of a multipart request and replaces the content
+// of each uploaded file with its size, so that uploads do not store whole files in "record".
+func summarizeMultipartBody(contentType string, body []byte) (string, bool) {
+	mediaType, params, err := mime.ParseMediaType(contentType)
+	if err != nil || !strings.HasPrefix(mediaType, "multipart/") || params["boundary"] == "" {
+		return "", false
+	}
+
+	var sb strings.Builder
+	reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", false
+		}
+
+		content, err := io.ReadAll(part)
+		if err != nil {
+			return "", false
+		}
+
+		sb.WriteString("--" + params["boundary"] + "\r\n")
+		if part.FileName() != "" {
+			sb.WriteString(fmt.Sprintf("Content-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n\r\n[%d bytes]\r\n", part.FormName(), part.FileName(), len(content)))
+		} else {
+			sb.WriteString(fmt.Sprintf("Content-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n", part.FormName(), content))
+		}
+	}
+	sb.WriteString("--" + params["boundary"] + "--\r\n")
+	return sb.String(), true
 }
 
 func NewRecord(ctx *context.Context) (*Record, error) {
@@ -89,7 +157,7 @@ func NewRecord(ctx *context.Context) (*Record, error) {
 	}
 
 	// "id_token_hint" carries a JWT, so it is dropped instead of being persisted in the audit row.
-	requestUri := util.FilterQuery(ctx.Request.RequestURI, []string{"accessToken", "id_token_hint"})
+	requestUri := util.FilterQuery(ctx.Request.RequestURI, secretRecordQueries)
 	if len(requestUri) > 1000 {
 		requestUri = requestUri[0:1000]
 	}
@@ -97,7 +165,10 @@ func NewRecord(ctx *context.Context) (*Record, error) {
 	object := ""
 	if ctx.Input.RequestBody != nil && len(ctx.Input.RequestBody) != 0 {
 		object = string(ctx.Input.RequestBody)
-		object = maskPassword(object)
+		if summary, ok := summarizeMultipartBody(ctx.Request.Header.Get("Content-Type"), ctx.Input.RequestBody); ok {
+			object = summary
+		}
+		object = maskSecrets(object)
 	}
 
 	respBytes, err := json.Marshal(ctx.Input.Data()["json"])
@@ -109,6 +180,23 @@ func NewRecord(ctx *context.Context) (*Record, error) {
 	err = json.Unmarshal(respBytes, &resp)
 	if err != nil {
 		return nil, err
+	}
+
+	// the OAuth endpoints answer errors as {error, error_description} (RFC 6749 section 5.2)
+	if resp.Status == "" {
+		var tokenError TokenError
+		if json.Unmarshal(respBytes, &tokenError) == nil && tokenError.Error != "" {
+			resp.Status = "error"
+			resp.Msg = tokenError.Error
+			if tokenError.ErrorDescription != "" {
+				resp.Msg = fmt.Sprintf("%s: %s", tokenError.Error, tokenError.ErrorDescription)
+			}
+		}
+	}
+
+	statusCode := 200
+	if ctx.ResponseWriter.Status != 0 {
+		statusCode = ctx.ResponseWriter.Status
 	}
 
 	if action != "buy-product" && action != "notify-payment" {
@@ -124,11 +212,7 @@ func NewRecord(ctx *context.Context) (*Record, error) {
 		dataResp = fmt.Sprintf(", data:%s", string(dataByte))
 	}
 
-	language := ctx.Request.Header.Get("Accept-Language")
-	if len(language) > 2 {
-		language = language[0:2]
-	}
-	languageCode := conf.GetLanguage(language)
+	languageCode := conf.GetAcceptLanguage(ctx.Request.Header.Get("Accept-Language"))
 
 	record := Record{
 		Name:        util.GenerateId(),
@@ -140,7 +224,7 @@ func NewRecord(ctx *context.Context) (*Record, error) {
 		Action:      action,
 		Language:    languageCode,
 		Object:      object,
-		StatusCode:  200,
+		StatusCode:  statusCode,
 		Response:    fmt.Sprintf("{status:\"%s\", msg:\"%s\"%s}", resp.Status, resp.Msg, dataResp),
 		IsTriggered: false,
 	}
@@ -148,17 +232,18 @@ func NewRecord(ctx *context.Context) (*Record, error) {
 }
 
 // SetUser sets the record's organization and user from the subject's user ID. An M2M
-// credential ("app/<name>") is recorded in the application's organization, because the
-// pseudo organization "app" is shown by no organization's audit log.
+// credential ("app/<name>" or "app-dcr/<name>") is recorded in the application's organization,
+// because the pseudo organizations "app" and "app-dcr" are shown by no organization's audit log.
 func (record *Record) SetUser(userId string) error {
 	if IsAppUser(userId) {
-		appUser, err := GetAppUser(userId)
+		_, name := util.GetOwnerAndNameFromIdNoCheck(userId)
+		application, err := getAppUserApplication(name)
 		if err != nil {
 			return err
 		}
 
-		if appUser != nil {
-			record.Organization, record.User = appUser.Owner, appUser.Name
+		if application != nil {
+			record.Organization, record.User = application.Organization, userId
 			return nil
 		}
 	}
@@ -179,25 +264,36 @@ func addRecord(record *Record) (int64, error) {
 
 func AddRecord(record *Record) bool {
 	if logPostOnly {
-		if record.Method == "GET" && !alwaysLoggedActions[record.Action] {
+		// an API that doesn't exist is only recorded for a caller with credentials, an integration to fix
+		if record.Method == "GET" && !alwaysLoggedActions[record.Action] && record.StatusCode != 404 {
 			return false
 		}
 	}
 
-	record.Owner = record.Organization
-	record.Object = maskPassword(record.Object)
-
-	errWebhook := SendWebhooks(record)
-	if errWebhook == nil {
-		record.IsTriggered = true
-	} else {
-		fmt.Println(errWebhook)
+	// an empty owner matches no audit log query and no retention policy
+	if record.Organization == "" {
+		record.Organization = "built-in"
 	}
+	record.Owner = record.Organization
+	record.Object = maskSecrets(record.Object)
 
-	affected, err := addRecord(record)
+	record.IsTriggered = true
+	affected, err := addChainedRecord(record)
 	if err != nil {
 		panic(err)
 	}
+
+	errWebhook := SendWebhooks(record)
+	if errWebhook != nil {
+		fmt.Println(errWebhook)
+		record.IsTriggered = false
+		_, err = ormer.Engine.ID(record.Id).Cols("is_triggered").Update(record)
+		if err != nil {
+			fmt.Println(err)
+		}
+	}
+
+	sendAuditRecord(record)
 
 	return affected != 0
 }
@@ -207,9 +303,9 @@ func GetRecordCount(field, value string, filterRecord *Record) (int64, error) {
 	return session.Count(filterRecord)
 }
 
-func GetRecords() ([]*Record, error) {
+func GetRecords(organization string) ([]*Record, error) {
 	records := []*Record{}
-	err := ormer.Engine.Desc("id").Find(&records)
+	err := ormer.Engine.Desc("id").Find(&records, &Record{Organization: organization})
 	if err != nil {
 		return records, err
 	}
@@ -301,6 +397,11 @@ func addWebhookRecord(webhook *Webhook, record *Record, statusCode int, respBody
 		respBody = respBody[0:300]
 	}
 
+	requestUri := webhook.Url
+	if webhook.isProviderType() {
+		requestUri = fmt.Sprintf("%s: %s", webhook.Type, webhook.Provider)
+	}
+
 	webhookRecord := &Record{
 		Owner:        record.Owner,
 		Name:         util.GenerateId(),
@@ -310,7 +411,7 @@ func addWebhookRecord(webhook *Webhook, record *Record, statusCode int, respBody
 
 		Method:      webhook.Method,
 		Action:      "send-webhook",
-		RequestUri:  webhook.Url,
+		RequestUri:  requestUri,
 		StatusCode:  statusCode,
 		Response:    respBody,
 		Language:    record.Language,
@@ -364,7 +465,17 @@ func SendWebhooks(record *Record) error {
 		}
 
 		var user *User
-		if webhook.IsUserExtended {
+		if webhook.isProviderType() {
+			if isFailedRecord(record) {
+				continue
+			}
+
+			user, err = getWebhookReceiverUser(record)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("webhook %s: failed to get user: %w", webhook.GetId(), err))
+				continue
+			}
+		} else if webhook.IsUserExtended {
 			user, err = getUser(record.Organization, record.User)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("webhook %s: failed to get user: %w", webhook.GetId(), err))

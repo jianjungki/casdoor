@@ -6,8 +6,8 @@ import {Tooltip, TooltipContent, TooltipTrigger} from "@/components/ui/tooltip";
 import {WeChatQrDialog, needsWeChatQrDialog} from "@/components/auth/WeChatQrDialog";
 import * as AuthBackend from "@/backend/AuthBackend";
 import * as Provider from "@/auth/Provider";
-import {authViaMetaMask} from "@/auth/Web3Auth";
 import * as Setting from "@/lib/setting";
+import {hasPluginScript, runPluginSignIn} from "@/ee/lib/plugin-signin";
 
 interface ProviderButtonsProps {
   application: any;
@@ -17,6 +17,8 @@ interface ProviderButtonsProps {
   rule?: string;
   /** return false to swallow the click, e.g. on an unaccepted agreement */
   onBeforeClick?: () => boolean;
+  /** return true when the page handles the provider itself instead of leaving for it */
+  onProvider?: (providerItem: any) => boolean;
 }
 
 /** The providers an application offers for that method, in the order it lists them. */
@@ -32,10 +34,10 @@ function goToSamlUrl(provider: any, search: string) {
   const clientId = params.get("client_id") ?? "";
   const state = params.get("state");
   const realRedirectUri = params.get("redirect_uri");
-  const redirectUri = `${window.location.origin}/callback/saml`;
+  const redirectUri = `${Setting.getOriginUrl()}/callback/saml`;
 
   const relayState = `${clientId}&${state}&${provider.name}&${realRedirectUri}&${redirectUri}`;
-  AuthBackend.getSamlLogin(`${provider.owner}/${provider.name}`, btoa(relayState)).then((res: any) => {
+  AuthBackend.getSamlLogin(`${provider.owner}/${provider.name}`, btoa(relayState), params.get("login_hint") ?? "").then((res: any) => {
     if (res.status !== "ok") {
       Setting.showMessage("error", res.msg);
       return;
@@ -51,10 +53,10 @@ function goToSamlUrl(provider: any, search: string) {
 /**
  * The third-party login buttons of an application. The visibility rules and the
  * authorize URL are the ones the antd frontend used, so the round-trip through
- * /callback keeps working unchanged. SAML, Web3 and the WeChat media platform
+ * /callback keeps working unchanged. SAML and the WeChat media platform
  * take their own paths, as in web/src/auth/ProviderButton.js.
  */
-export function ProviderButtons({application, method, rule, onBeforeClick}: ProviderButtonsProps) {
+export function ProviderButtons({application, method, rule, onBeforeClick, onProvider}: ProviderButtonsProps) {
   const location = useLocation();
   const [wechatItem, setWechatItem] = React.useState<any>(null);
 
@@ -67,17 +69,15 @@ export function ProviderButtons({application, method, rule, onBeforeClick}: Prov
       goToSamlUrl(provider, location.search);
       return;
     }
-    if (provider.category === "Web3") {
-      if (provider.type === "MetaMask") {
-        authViaMetaMask(application, provider, method);
-      } else {
-        // Web3Onboard needs the @web3-onboard wallet modules, which are not ported yet
-        Setting.showMessage("error", `${i18next.t("general:Failed to connect to server")}: ${provider.type}`);
-      }
+    if (onProvider?.(providerItem)) {
       return;
     }
     if (needsWeChatQrDialog(provider)) {
       setWechatItem(providerItem);
+      return;
+    }
+    if (hasPluginScript(provider)) {
+      runPluginSignIn(application, provider, method);
       return;
     }
 
@@ -133,14 +133,15 @@ export function ProviderButtons({application, method, rule, onBeforeClick}: Prov
   // rule a short list still gets the buttons and a long one the grid.
   const big = rule === "big" || (rule !== "small" && items.length <= 3);
   if (big) {
+    // gaps are the buttons' own margins, so the default "Providers" CSS (.provider-big-img margin-bottom) applies to every gap
     return (
-      <div className="space-y-2">
+      <div className="flex flex-col">
         {items.map((item: any) => (
           <Button
             key={item.name}
             type="button"
             variant="outline"
-            className="provider-big-img w-full justify-start gap-3 px-4 font-normal"
+            className="provider-big-img mb-2 w-full justify-start gap-3 px-4 font-normal last:mb-0"
             onClick={() => onClick(item)}
           >
             <img

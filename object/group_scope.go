@@ -247,7 +247,7 @@ func GetScopedTreeData(groups []*Group, owner string) []*Group {
 	return tree
 }
 
-func GetManagedUsers(owner string, username string, groupName string) ([]*User, error) {
+func GetManagedUsers(owner string, username string, groupName string, status string) ([]*User, error) {
 	userNames, err := getManagedUserNames(owner, username, groupName)
 	if err != nil {
 		return nil, err
@@ -257,14 +257,18 @@ func GetManagedUsers(owner string, username string, groupName string) ([]*User, 
 	}
 
 	users := []*User{}
-	err = ormer.Engine.Where("owner = ?", owner).In("name", userNames).Desc("created_time").Find(&users)
+	session := ormer.Engine.Where("owner = ?", owner).In("name", userNames).Desc("created_time")
+	if cond := GetUserStatusCond(status, ""); cond != nil {
+		session = session.And(cond)
+	}
+	err = session.Find(&users)
 	if err != nil {
 		return nil, err
 	}
 	return users, nil
 }
 
-func GetManagedUserCount(owner, username, field, value, groupName string) (int64, error) {
+func GetManagedUserCount(owner, username, field, value, groupName, status string) (int64, error) {
 	userNames, err := getManagedUserNames(owner, username, groupName)
 	if err != nil {
 		return 0, err
@@ -278,6 +282,9 @@ func GetManagedUserCount(owner, username, field, value, groupName string) (int64
 	session := ormer.Engine.Table(prefixedUserTable).Where("owner = ?", owner).In("name", userNames)
 	if field != "" && value != "" && util.FilterField(field) {
 		session = session.And(fmt.Sprintf("%s.%s like ?", prefixedUserTable, util.CamelToSnakeCase(field)), "%"+value+"%")
+	}
+	if cond := GetUserStatusCond(status, ""); cond != nil {
+		session = session.And(cond)
 	}
 	return session.Count(&User{})
 }
@@ -294,7 +301,7 @@ func GetManagedOnlineUserCount(owner, username string, isOnline int) (int64, err
 	return ormer.Engine.Where("owner = ?", owner).And("is_online = ?", isOnline).In("name", userNames).Count(&User{})
 }
 
-func GetPaginationManagedUsers(owner, username string, offset, limit int, field, value, sortField, sortOrder, groupName string) ([]*User, error) {
+func GetPaginationManagedUsers(owner, username string, offset, limit int, field, value, sortField, sortOrder, groupName, status string) ([]*User, error) {
 	userNames, err := getManagedUserNames(owner, username, groupName)
 	if err != nil {
 		return nil, err
@@ -312,6 +319,9 @@ func GetPaginationManagedUsers(owner, username string, offset, limit int, field,
 	}
 	if field != "" && value != "" && util.FilterField(field) {
 		session = session.And(fmt.Sprintf("%s.%s like ?", prefixedUserTable, util.CamelToSnakeCase(field)), "%"+value+"%")
+	}
+	if cond := GetUserStatusCond(status, ""); cond != nil {
+		session = session.And(cond)
 	}
 	if sortField == "" || sortOrder == "" || !util.FilterField(sortField) {
 		sortField = "created_time"

@@ -15,6 +15,8 @@
 package controllers
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/casdoor/casdoor/object"
@@ -64,6 +66,11 @@ func (c *ApiController) MfaSetupInitiate() {
 		return
 	}
 
+	if !object.IsMfaTypeAllowed(organization, user, mfaType) {
+		c.ResponseError(fmt.Sprintf("the MFA type: %s is not allowed by the MFA items", mfaType))
+		return
+	}
+
 	issuer := ""
 	if organization != nil && organization.DisplayName != "" {
 		issuer = organization.DisplayName
@@ -100,8 +107,12 @@ func (c *ApiController) MfaSetupVerify() {
 	dest := c.Ctx.Request.Form.Get("dest")
 	countryCode := c.Ctx.Request.Form.Get("countryCode")
 
-	if mfaType == "" || passcode == "" {
-		c.ResponseError("missing auth type or passcode")
+	if mfaType == "" {
+		c.ResponseError("missing the MFA type")
+		return
+	}
+	if passcode == "" {
+		c.ResponseError(c.T("mfa:Please enter the verification code"))
 		return
 	}
 
@@ -161,12 +172,55 @@ func (c *ApiController) MfaSetupVerify() {
 		return
 	}
 
-	err := mfaUtil.SetupVerify(passcode)
+	user, err := object.GetUser(util.GetId(c.Ctx.Request.Form.Get("owner"), c.Ctx.Request.Form.Get("name")))
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+	if user == nil {
+		c.ResponseError("User doesn't exist")
+		return
+	}
+
+	config.User = user
+	if mfaType == object.TotpType {
+		dest = secret
+	}
+	verifiedDest := getMfaSetupDest(mfaType, dest, countryCode)
+	err = object.VerifyMfaWithLimit(user, func() error { return mfaUtil.SetupVerify(passcode, c.GetAcceptLanguage()) }, c.GetAcceptLanguage())
 	if err != nil {
 		c.ResponseError(err.Error())
 	} else {
+		c.SetSession(mfaSetupVerifiedDestSession, verifiedDest)
 		c.ResponseOk(http.StatusText(http.StatusOK))
 	}
+}
+
+const mfaSetupVerifiedDestSession = "mfaSetupVerifiedDest"
+
+func getMfaSetupDest(mfaType string, dest string, countryCode string) string {
+	if mfaType == object.SmsType {
+		dest, _ = util.GetE164Number(dest, countryCode)
+	}
+	return mfaType + ":" + dest
+}
+
+func (c *ApiController) checkMfaSetupDest(user *object.User, mfaType string, secret string) bool {
+	if (mfaType != object.SmsType && mfaType != object.EmailType && mfaType != object.TotpType) || c.IsAdminOf(user) {
+		return true
+	}
+
+	dest := user.Email
+	if mfaType == object.SmsType {
+		dest = user.Phone
+	} else if mfaType == object.TotpType {
+		dest = secret
+	}
+	if c.GetSession(mfaSetupVerifiedDestSession) != getMfaSetupDest(mfaType, dest, user.CountryCode) {
+		c.ResponseError("the MFA destination has not been verified")
+		return false
+	}
+	return true
 }
 
 // MfaSetupEnable
@@ -265,12 +319,28 @@ func (c *ApiController) MfaSetupEnable() {
 		return
 	}
 
+	organization, err := object.GetOrganizationByUser(user)
+	if err != nil {
+		c.ResponseError(err.Error())
+		return
+	}
+
+	if !object.IsMfaTypeAllowed(organization, user, mfaType) {
+		c.ResponseError(fmt.Sprintf("the MFA type: %s is not allowed by the MFA items", mfaType))
+		return
+	}
+
+	if !c.checkMfaSetupDest(user, mfaType, secret) {
+		return
+	}
+
 	err = mfaUtil.Enable(user)
 	if err != nil {
 		c.ResponseError(err.Error())
 		return
 	}
 
+	c.DelSession(mfaSetupVerifiedDestSession)
 	c.ResponseOk(http.StatusText(http.StatusOK))
 }
 
@@ -278,8 +348,11 @@ func (c *ApiController) MfaSetupEnable() {
 // @Title DeleteMfa
 // @Tag MFA API
 // @Description Delete MFA
-// @Param   owner formData string true "The owner of the user"
-// @Param   name  formData string true "The name of the user"
+// @Param   owner        formData string true  "The owner of the user"
+// @Param   name         formData string true  "The name of the user"
+// @Param   password     formData string false "The current password, required when users disable their own MFA unless passcode or recoveryCode is given"
+// @Param   passcode     formData string false "A TOTP passcode of the user's authenticator app"
+// @Param   recoveryCode formData string false "One of the user's MFA recovery codes"
 // @Success 200 {object} controllers.Response The Response object
 // @router /delete-mfa/ [post]
 func (c *ApiController) DeleteMfa() {
@@ -295,6 +368,14 @@ func (c *ApiController) DeleteMfa() {
 	if user == nil {
 		c.ResponseError("User doesn't exist")
 		return
+	}
+
+	if c.GetSessionUsername() == userId && hasEnabledMfa(user) {
+		err = c.checkMfaDisableProof(user)
+		if err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
 	}
 
 	err = object.DisabledMultiFactorAuth(user)
@@ -337,4 +418,52 @@ func (c *ApiController) SetPreferredMfa() {
 		return
 	}
 	c.ResponseOk(object.GetAllMfaProps(user, true))
+}
+
+func hasEnabledMfa(user *object.User) bool {
+	for _, mfaProps := range object.GetAllMfaProps(user, true) {
+		if mfaProps.Enabled {
+			return true
+		}
+	}
+	return len(user.RecoveryCodes) > 0
+}
+
+func (c *ApiController) checkMfaDisableProof(user *object.User) error {
+	lang := c.GetAcceptLanguage()
+	password := c.Ctx.Request.Form.Get("password")
+	passcode := c.Ctx.Request.Form.Get("passcode")
+	recoveryCode := c.Ctx.Request.Form.Get("recoveryCode")
+
+	if password != "" {
+		organization, err := object.GetOrganizationByUser(user)
+		if err != nil {
+			return err
+		}
+		if organization != nil && organization.PasswordObfuscatorType != "" && organization.PasswordObfuscatorType != "Plain" {
+			plainPassword, err := util.GetUnobfuscatedPassword(organization.PasswordObfuscatorType, organization.PasswordObfuscatorKey, password)
+			if err == nil {
+				password = plainPassword
+			}
+		}
+
+		if user.Ldap != "" {
+			return object.CheckLdapUserPassword(user, password, lang)
+		}
+		return object.CheckPassword(user, password, lang)
+	}
+
+	if passcode != "" {
+		mfaProps := user.GetMfaProps(object.TotpType, false)
+		if !mfaProps.Enabled {
+			return fmt.Errorf(c.T("mfa:The user has not enabled the MFA type: %s"), object.TotpType)
+		}
+		return object.VerifyMfaWithLimit(user, func() error { return c.verifyMfaPasscode(user, mfaProps, passcode) }, lang)
+	}
+
+	if recoveryCode != "" {
+		return object.VerifyMfaWithLimit(user, func() error { return object.MfaRecover(user, recoveryCode) }, lang)
+	}
+
+	return errors.New(c.T("mfa:Please confirm it is you with your password, an authenticator code or a recovery code"))
 }

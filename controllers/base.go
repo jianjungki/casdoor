@@ -16,14 +16,19 @@ package controllers
 
 import (
 	"context"
+	"net/http"
+	"path"
 	"strings"
 	"time"
 
 	"github.com/beego/beego/v2/core/logs"
 	"github.com/beego/beego/v2/server/web"
+	"github.com/casdoor/casdoor/ee/tracing"
 	"github.com/casdoor/casdoor/mcpself"
 	"github.com/casdoor/casdoor/object"
 	"github.com/casdoor/casdoor/util"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // ApiController
@@ -40,6 +45,83 @@ type RootController struct {
 
 type SessionData struct {
 	ExpireTime int64
+	// SlidingHours is set for an application with a sliding session: the session is extended by
+	// that many hours whenever it is used, instead of ending a fixed time after the sign-in
+	SlidingHours int64 `json:",omitempty"`
+}
+
+var signinPendingApis = map[string]bool{
+	"/api/login":                  true,
+	"/api/logout":                 true,
+	"/api/sso-logout":             true,
+	"/api/get-account":            true,
+	"/api/get-user-application":   true,
+	"/api/send-verification-code": true,
+}
+
+var passwordPendingApis = map[string]bool{
+	"/api/set-password": true,
+}
+
+var mfaPendingApis = map[string]bool{
+	"/api/check-user-password": true,
+	"/api/mfa/setup/initiate":  true,
+	"/api/mfa/setup/verify":    true,
+	"/api/mfa/setup/enable":    true,
+	"/api/mfa/push/send":       true,
+	"/api/mfa/push/challenge":  true,
+}
+
+func (c *ApiController) Prepare() {
+	urlPath := path.Clean(c.Ctx.Request.URL.Path)
+	if signinPendingApis[urlPath] {
+		return
+	}
+
+	if c.isContactPending() {
+		if !contactPendingApis[urlPath] {
+			c.Ctx.Input.SetData("currentUserId", "")
+		}
+		return
+	}
+
+	needUpdatePassword, needMfa := c.getSessionSigninPending()
+	if !needUpdatePassword && !needMfa {
+		return
+	}
+	if (needUpdatePassword && passwordPendingApis[urlPath]) || (needMfa && mfaPendingApis[urlPath]) {
+		return
+	}
+
+	c.Ctx.Input.SetData("currentUserId", "")
+}
+
+func (c *ApiController) getSessionSigninPending() (bool, bool) {
+	if credentialUser, _ := c.Ctx.Input.GetData("requestCredentialUser").(string); credentialUser != "" {
+		return false, false
+	}
+	if impersonating, _ := c.Ctx.Input.GetData("impersonating").(bool); impersonating {
+		return false, false
+	}
+
+	userId := c.GetSessionUsername()
+	if userId == "" || object.IsAppUser(userId) {
+		return false, false
+	}
+
+	user, err := object.GetUser(userId)
+	if err != nil {
+		return true, true
+	}
+	if user == nil {
+		return false, false
+	}
+
+	organization, err := object.GetOrganizationByUser(user)
+	if err != nil {
+		return true, true
+	}
+	return user.NeedUpdatePassword, object.IsNeedPromptMfa(organization, user)
 }
 
 func (c *ApiController) IsGlobalAdmin() bool {
@@ -66,6 +148,17 @@ func (c *ApiController) IsAdminOf(user2 *object.User) bool {
 	}
 
 	return user != nil && user2 != nil && user.IsAdmin && user.Owner == user2.Owner
+}
+
+// IsAdminOfOrganization checks that the current user administers the organization: a
+// global admin does, an org admin only their own organization.
+func (c *ApiController) IsAdminOfOrganization(organization string) bool {
+	isGlobalAdmin, user := c.isGlobalAdmin()
+	if isGlobalAdmin {
+		return true
+	}
+
+	return user != nil && user.IsAdmin && user.Owner == organization
 }
 
 func (c *ApiController) IsAdminOrSelf(user2 *object.User) bool {
@@ -110,7 +203,7 @@ func (c *ApiController) isGlobalAdmin() (bool, *object.User) {
 		return appUser.IsGlobalAdmin(), appUser
 	}
 
-	user := c.getCurrentUser()
+	user := c.GetCurrentUser()
 	if user == nil {
 		return false, nil
 	}
@@ -118,7 +211,7 @@ func (c *ApiController) isGlobalAdmin() (bool, *object.User) {
 	return user.IsGlobalAdmin(), user
 }
 
-func (c *ApiController) getCurrentUser() *object.User {
+func (c *ApiController) GetCurrentUser() *object.User {
 	var user *object.User
 	var err error
 	userId := c.GetSessionUsername()
@@ -135,7 +228,7 @@ func (c *ApiController) getCurrentUser() *object.User {
 }
 
 func (c *ApiController) requireOrganizationAccess(owner string) *object.User {
-	currentUser := c.getCurrentUser()
+	currentUser := c.GetCurrentUser()
 	if !c.IsAdmin() && (currentUser == nil || currentUser.Owner != owner) {
 		c.ResponseError(c.T("auth:Unauthorized operation"))
 		return nil
@@ -244,9 +337,76 @@ func (c *ApiController) GetSessionOidc() (string, string) {
 	return scope, aud
 }
 
+func (c *ApiController) renewSessionIdForUser(userId string) {
+	if sessionUser, _ := c.GetSession("username").(string); sessionUser == userId {
+		return
+	}
+
+	if c.isSessionCreatedInRequest() {
+		return
+	}
+
+	err := c.SessionRegenerateID()
+	if err != nil {
+		logs.Error("SessionRegenerateID failed, error: %s", err)
+	}
+}
+
+// StartBrowserSession signs the user in on this browser for the hours given, kept with the sessions of the
+// application like a sign-in on the login page
+func (c *ApiController) StartBrowserSession(user *object.User, application string, hours int64) error {
+	userId := user.GetId()
+	clientIp := util.GetClientIpFromRequest(c.Ctx.Request)
+	c.renewSessionIdForUser(userId)
+	c.SetSessionUsername(userId)
+	c.setExpireForSession(hours, false)
+
+	err := object.RecordUserSignin(user, clientIp)
+	if err != nil {
+		return err
+	}
+
+	sessionId := c.Ctx.Input.CruSession.SessionID(context.Background())
+	_, err = object.AddSession(&object.Session{
+		Owner:       user.Owner,
+		Name:        user.Name,
+		Application: application,
+		SessionId:   []string{sessionId},
+		SessionInfos: []*object.SessionInfo{{
+			SessionId:      sessionId,
+			CreatedTime:    util.GetCurrentTime(),
+			LastActiveTime: util.GetCurrentTime(),
+			ExpireTime:     time.Now().Add(time.Duration(hours) * time.Hour).Format(time.RFC3339),
+			Ip:             clientIp,
+			UserAgent:      c.Ctx.Request.UserAgent(),
+		}},
+	})
+	return err
+}
+
+// isSessionCreatedInRequest reports whether the session ID was generated for this request and is already being set in the response
+func (c *ApiController) isSessionCreatedInRequest() bool {
+	sessionId := c.StartSession().SessionID(context.Background())
+	cookies := (&http.Response{Header: c.Ctx.ResponseWriter.Header()}).Cookies()
+	for _, cookie := range cookies {
+		if cookie.Name == web.BConfig.WebConfig.Session.SessionName && cookie.Value == sessionId {
+			return true
+		}
+	}
+	return false
+}
+
 // SetSessionUsername ...
 func (c *ApiController) SetSessionUsername(user string) {
 	c.SetSession("username", user)
+	c.clearSessionOidc()
+}
+
+// clearSessionOidc drops the access token scope and token binding left by AutoSigninFilter, which would otherwise limit an interactive sign-in
+func (c *ApiController) clearSessionOidc() {
+	c.DelSession("scope")
+	c.DelSession("aud")
+	c.DelSession(object.SessionSigninTokenId)
 }
 
 func (c *ApiController) SetSessionToken(accessToken string) {
@@ -282,9 +442,21 @@ func (c *ApiController) SetSessionData(s *SessionData) {
 
 func (c *ApiController) setMfaUserSession(userId string) {
 	c.SetSession(object.MfaSessionUserId, userId)
+	// the MFA step that follows adds its own methods to those of the first factor
+	if methods, _ := c.Ctx.Input.GetData("authMethods").([]string); userId != "" && len(methods) != 0 {
+		c.SetSession("mfaAuthMethods", strings.Join(methods, " "))
+	} else {
+		c.DelSession("mfaAuthMethods")
+	}
 }
 
-func (c *ApiController) getMfaUserSession() string {
+// getMfaSessionAuthMethods returns the "amr" values of the first factor of the sign-in that asked for MFA
+func (c *ApiController) getMfaSessionAuthMethods() []string {
+	methods, _ := c.GetSession("mfaAuthMethods").(string)
+	return strings.Fields(methods)
+}
+
+func (c *ApiController) GetMfaUserSession() string {
 	userId := c.Ctx.Input.CruSession.Get(context.Background(), object.MfaSessionUserId)
 	if userId == nil {
 		return ""
@@ -292,18 +464,22 @@ func (c *ApiController) getMfaUserSession() string {
 	return userId.(string)
 }
 
-func (c *ApiController) setExpireForSession(cookieExpireInHours int64) {
+func (c *ApiController) setExpireForSession(cookieExpireInHours int64, sliding bool) {
 	timestamp := time.Now().Unix()
 	if cookieExpireInHours == 0 {
 		cookieExpireInHours = 720
 	}
 	timestamp += 3600 * cookieExpireInHours
-	c.SetSessionData(&SessionData{
+	sessionData := &SessionData{
 		ExpireTime: timestamp,
-	})
+	}
+	if sliding {
+		sessionData.SlidingHours = cookieExpireInHours
+	}
+	c.SetSessionData(sessionData)
 }
 
-func wrapActionResponse(affected bool, e ...error) *Response {
+func WrapActionResponse(affected bool, e ...error) *Response {
 	if len(e) != 0 && e[0] != nil {
 		return &Response{Status: "error", Msg: e[0].Error()}
 	} else if affected {
@@ -341,4 +517,10 @@ func (c *ApiController) McpResponseError(id interface{}, code int, message strin
 	c.Ctx.Output.Header("Content-Type", "application/json")
 	c.Data["json"] = resp
 	c.ServeJSON()
+}
+
+// traceStep starts a child span of the request's trace, for the steps of the sign-in
+func (c *ApiController) traceStep(name string, attributes ...attribute.KeyValue) (context.Context, trace.Span) {
+	parent, _ := c.Ctx.Input.GetData("otelContext").(context.Context)
+	return tracing.Start(parent, name, attributes...)
 }

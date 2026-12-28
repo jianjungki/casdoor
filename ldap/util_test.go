@@ -32,7 +32,10 @@ func TestLdapFilterAsQuery(t *testing.T) {
 		{"Should be SQL for FilterPresent", "(mail=*)", "email IS NOT NULL", nil},
 		{"Should be SQL for FilterGreaterOrEqual", "(mail>=admin)", "email>=?", args("admin")},
 		{"Should be SQL for FilterLessOrEqual", "(mail<=admin)", "email<=?", args("admin")},
-		{"Should be SQL for FilterSubstrings", "(mail=admin*ex*c*m)", "email LIKE ?", args("admin%ex%c%m")},
+		{"Should be SQL for FilterSubstrings", "(mail=admin*ex*c*m)", "email LIKE ? ESCAPE '!'", args("admin%ex%c%m")},
+		{"Should be SQL for FilterSubstrings with initial only", "(mail=admin*)", "email LIKE ? ESCAPE '!'", args("admin%")},
+		{"Should be SQL for FilterSubstrings with final only", "(mail=*example.com)", "email LIKE ? ESCAPE '!'", args("%example.com")},
+		{"Should be SQL for FilterSubstrings with any only", "(mail=*example*)", "email LIKE ? ESCAPE '!'", args("%example%")},
 		{"Should be SQL for country attribute c", "(c=US)", "region=?", args("US")},
 		{"Should be SQL for country attribute co", "(co=United States)", "region=?", args("United States")},
 	}
@@ -276,4 +279,32 @@ func buildLdapSearchRequest(filter string) (*ber.Packet, error) {
 	packet.AppendChild(pkt)
 
 	return packet, nil
+}
+
+func TestGetUsername(t *testing.T) {
+	scenarios := []struct {
+		input    string
+		expected string
+	}{
+		{"(&(objectClass=posixAccount)(uid=admin))", "admin"},
+		{"(|(uid=admin@example.com)(mail=admin@example.com))", "*"},
+		{"(uid=ad*)", "*"},
+		{"(!(uid=nobody))", "*"},
+	}
+
+	for _, scenery := range scenarios {
+		t.Run(scenery.input, func(t *testing.T) {
+			searchRequest, err := buildLdapSearchRequest(scenery.input)
+			if err != nil {
+				assert.FailNow(t, "Unable to create searchRequest", err)
+			}
+			m, err := message.ReadLDAPMessage(message.NewBytes(0, searchRequest.Bytes()))
+			if err != nil {
+				assert.FailNow(t, "Unable to create searchRequest", err)
+			}
+			req := m.ProtocolOp().(message.SearchRequest)
+
+			assert.Equal(t, scenery.expected, getUsername(req.Filter()))
+		})
+	}
 }

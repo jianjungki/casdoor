@@ -1,12 +1,15 @@
 
 import i18next from "i18next";
+import {HelpCircle} from "lucide-react";
 import {Input} from "@/components/ui/input";
 import {Switch} from "@/components/ui/switch";
+import {Tooltip, TooltipContent, TooltipTrigger} from "@/components/ui/tooltip";
 import {MultiSelect} from "@/components/common/MultiSelect";
 import {SelectField} from "@/components/common/SelectField";
 import type {SearchableOption} from "@/components/common/SearchableSelect";
 import {EditableTable} from "@/components/crud/EditableTable";
 import {FormRow} from "@/components/crud/FormRow";
+import {SkipMfaColumnTitle} from "@/components/application/SkipMfaColumnTitle";
 import type {ApplicationTabProps} from "@/components/application/types";
 import {
   enumLabel,
@@ -16,11 +19,12 @@ import {
   PROVIDER_CAPTCHA_RULES,
   PROVIDER_CODE_RULES,
   PROVIDER_GOOGLE_RULES,
+  PROVIDER_REQUIRED_CONTACTS,
 } from "@/lib/enum-labels";
 import * as Setting from "@/lib/setting";
 
 /** the provider kinds a user account can be linked to */
-const LINKABLE_PROVIDER_CATEGORIES = ["OAuth", "Web3", "SAML"];
+const LINKABLE_PROVIDER_CATEGORIES = ["OAuth", "SAML"];
 
 /** the methods an Email or SMS provider row can be picked for, "All" being the absence of one */
 const CODE_PROVIDER_METHODS = Object.keys(PROVIDER_CODE_RULES).filter((rule) => rule !== "all");
@@ -133,6 +137,7 @@ export function ApplicationProvidersTab({
               canSignIn: true,
               canUnlink: true,
               prompted: false,
+              skipMfa: false,
               signupGroup: "",
               rule: "None",
             };
@@ -152,7 +157,13 @@ export function ApplicationProvidersTab({
                 return (
                   <SelectField
                     value={row.name}
-                    onChange={(v) => patch({name: v})}
+                    onChange={(v) => {
+                      // the row carries its provider, which would otherwise still be the previous one
+                      const provider = providerObjs.find((item: any) => item.name === v);
+                      patch(provider?.category === "Email" || provider?.category === "SMS"
+                        ? {name: v, provider, rule: "all"}
+                        : {name: v, provider});
+                    }}
                     options={providers
                       .filter((option) => !taken.has(option.value))
                       .map((option) => ({id: option.value, name: option.label as string}))}
@@ -164,25 +175,28 @@ export function ApplicationProvidersTab({
               key: "canSignUp",
               title: i18next.t("provider:Can signup"),
               width: 110,
-              render: (row: any, _i, patch) => (
-                <Switch checked={!!row.canSignUp} onCheckedChange={(v) => patch({canSignUp: v})} />
-              ),
+              render: (row: any, _i, patch) =>
+                LINKABLE_PROVIDER_CATEGORIES.includes(resolveProvider(row)?.category) ? (
+                  <Switch checked={!!row.canSignUp} onCheckedChange={(v) => patch({canSignUp: v})} />
+                ) : null,
             },
             {
               key: "canSignIn",
               title: i18next.t("provider:Can signin"),
               width: 110,
-              render: (row: any, _i, patch) => (
-                <Switch checked={!!row.canSignIn} onCheckedChange={(v) => patch({canSignIn: v})} />
-              ),
+              render: (row: any, _i, patch) =>
+                LINKABLE_PROVIDER_CATEGORIES.includes(resolveProvider(row)?.category) ? (
+                  <Switch checked={!!row.canSignIn} onCheckedChange={(v) => patch({canSignIn: v})} />
+                ) : null,
             },
             {
               key: "canUnlink",
               title: i18next.t("provider:Can unlink"),
               width: 110,
-              render: (row: any, _i, patch) => (
-                <Switch checked={!!row.canUnlink} onCheckedChange={(v) => patch({canUnlink: v})} />
-              ),
+              render: (row: any, _i, patch) =>
+                LINKABLE_PROVIDER_CATEGORIES.includes(resolveProvider(row)?.category) ? (
+                  <Switch checked={!!row.canUnlink} onCheckedChange={(v) => patch({canUnlink: v})} />
+                ) : null,
             },
             {
               key: "prompted",
@@ -192,6 +206,15 @@ export function ApplicationProvidersTab({
               render: (row: any, _i, patch) =>
                 LINKABLE_PROVIDER_CATEGORIES.includes(resolveProvider(row)?.category) ? (
                   <Switch checked={!!row.prompted} onCheckedChange={(v) => patch({prompted: v})} />
+                ) : null,
+            },
+            {
+              key: "skipMfa",
+              title: <SkipMfaColumnTitle />,
+              width: 110,
+              render: (row: any, _i, patch) =>
+                LINKABLE_PROVIDER_CATEGORIES.includes(resolveProvider(row)?.category) ? (
+                  <Switch checked={!!row.skipMfa} onCheckedChange={(v) => patch({skipMfa: v})} />
                 ) : null,
             },
             {
@@ -205,7 +228,7 @@ export function ApplicationProvidersTab({
                 }
                 return (
                   <a
-                    href={`/providers/${provider.owner}/${provider.name}`}
+                    href={Setting.withBasePath(`/providers/${provider.owner}/${provider.name}`)}
                     target="_blank"
                     rel="noreferrer"
                     className="underline-offset-4 hover:underline"
@@ -249,9 +272,33 @@ export function ApplicationProvidersTab({
               render: (row: any, _i, patch) =>
                 LINKABLE_PROVIDER_CATEGORIES.includes(resolveProvider(row)?.category) ? (
                   <MultiSelect
-                    value={row.bindingRule?.length ? row.bindingRule : ["Email", "Phone", "Name"]}
+                    value={row.bindingRule ?? (resolveProvider(row)?.type === "DingTalk" ? ["Email", "Phone", "Name"] : ["Email", "Phone"])}
                     onChange={(v) => patch({bindingRule: v})}
                     options={enumOptions(PROVIDER_BINDING_RULES)}
+                  />
+                ) : null,
+            },
+            {
+              key: "requiredContact",
+              title: (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className="inline-flex items-center gap-1">
+                      {i18next.t("provider:Required contact")}
+                      <HelpCircle className="size-3.5 text-muted-foreground" />
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent className="max-w-xs">{i18next.t("provider:Required contact - Tooltip")}</TooltipContent>
+                </Tooltip>
+              ),
+              width: 170,
+              // the application gets a code from a sign-in through this provider only once the contact is verified
+              render: (row: any, _i, patch) =>
+                LINKABLE_PROVIDER_CATEGORIES.includes(resolveProvider(row)?.category) ? (
+                  <SelectField
+                    value={row.requiredContact || "None"}
+                    onChange={(v) => patch({requiredContact: v === "None" ? "" : v})}
+                    options={enumSelectOptions(PROVIDER_REQUIRED_CONTACTS)}
                   />
                 ) : null,
             },
@@ -260,7 +307,7 @@ export function ApplicationProvidersTab({
               title: i18next.t("provider:Signup group"),
               width: 150,
               render: (row: any, _i, patch) =>
-                ["OAuth", "Web3"].includes(resolveProvider(row)?.category) ? (
+                resolveProvider(row)?.category === "OAuth" ? (
                   <Input value={row.signupGroup ?? ""} onChange={(e) => patch({signupGroup: e.target.value})} />
                 ) : null,
             },
@@ -315,7 +362,7 @@ export function ApplicationProvidersTab({
                 );
               },
             },
-          ]}
+          ].filter((column) => application.enableSignUp || column.key !== "canSignUp")}
         />
       </FormRow>
     </>

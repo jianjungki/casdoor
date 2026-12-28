@@ -4,6 +4,7 @@ import {useNavigate, useParams} from "react-router-dom";
 import {UnauthorizedPage} from "@/components/common/UnauthorizedPage";
 import {Button} from "@/components/ui/button";
 import {Input} from "@/components/ui/input";
+import {EditionNotice} from "@/components/common/EditionNotice";
 import {Switch} from "@/components/ui/switch";
 import {Textarea} from "@/components/ui/textarea";
 import {Table, TableBody, TableCell, TableHead, TableHeader, TableRow} from "@/components/ui/table";
@@ -21,16 +22,18 @@ import {useAccount} from "@/hooks/use-account";
 import {useEditRecord} from "@/hooks/use-edit-record";
 import {useOrganizationOptions} from "@/hooks/use-options";
 import * as CertBackend from "@/backend/CertBackend";
+import * as IntegrationBackend from "@/backend/IntegrationBackend";
 import * as ProviderBackend from "@/backend/ProviderBackend";
 import * as ServerBackend from "@/backend/ServerBackend";
 import {submitEdit} from "@/lib/crud";
+import {getActionKind, parseBundle} from "@/lib/integration";
 import * as ProviderTest from "@/lib/provider-test";
 import * as Setting from "@/lib/setting";
 import {authConfig} from "@/auth/Auth";
 import copy from "copy-to-clipboard";
 
 const defaultUserMapping: Record<string, string> = {
-  id: "id",
+  id: "sub",
   username: "username",
   displayName: "displayName",
   email: "email",
@@ -59,32 +62,27 @@ const defaultSmsMapping: Record<string, string> = {
 };
 
 const CATEGORIES = [
-  "Captcha", "Email", "Face ID", "ID Verification", "Log", "MFA", "Notification",
-  "OAuth", "Payment", "SAML", "Scan", "SMS", "Storage", "Web3",
+  "Audit", "Captcha", "Email", "Face ID", "ID Verification", "Log", "MFA", "Notification",
+  "OAuth", "Payment", "SAML", "Scan", "SMS", "Storage",
 ].sort((a, b) => a.localeCompare(b));
 
 const HTTP_METHODS = ["GET", "POST", "PUT", "DELETE"];
 const CONTENT_TYPES = ["application/json", "application/x-www-form-urlencoded"];
 
-const SMS_PROVIDERS_WITHOUT_SIGN_NAME = ["Custom HTTP SMS", "Twilio SMS", "Amazon SNS", "Msg91 SMS", "Infobip SMS"];
-const SMS_PROVIDERS_WITHOUT_TEMPLATE_CODE = ["Infobip SMS"];
+const SMS_PROVIDERS_WITHOUT_SIGN_NAME = ["Custom HTTP SMS", "Twilio SMS", "Twilio Verify", "Amazon SNS", "Msg91 SMS", "Infobip SMS"];
+const SMS_PROVIDERS_WITHOUT_TEMPLATE_CODE = ["Infobip SMS", "Twilio Verify"];
+
+const SYSLOG_PROTOCOLS = ["UDP", "TCP", "TLS"];
+const SYSLOG_FACILITIES = [
+  "auth", "authpriv", "user", "daemon", "security",
+  "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7",
+];
+// CEF and LEEF, which SIEM and situational awareness platforms read, need an enterprise edition license
+const SYSLOG_FORMATS = ["RFC 5424", "RFC 3164", "CEF", "LEEF"];
 
 const SCAN_HOST_OPTIONS = ["127.0.0.1/32", "10.0.0.0/24", "172.16.0.0/24", "192.168.1.0/24"];
 const SCAN_PORT_OPTIONS = ["80", "3000", "8080"];
 const SCAN_PATH_OPTIONS = ["/", "/mcp", "/sse", "/mcp/sse"];
-
-/** the keys of web3Wallets in web/src/auth/Web3Auth.js — the values the backend stores in `metadata` */
-const WEB3_ONBOARD_WALLETS = [
-  {value: "injected", label: "Injected"},
-  {value: "phantom", label: "Phantom"},
-  {value: "coinbase", label: "Coinbase"},
-  {value: "trust", label: "Trust"},
-  {value: "gnosis", label: "Gnosis"},
-  {value: "sequence", label: "Sequence"},
-  {value: "taho", label: "Taho"},
-  {value: "frontier", label: "Frontier"},
-  {value: "infinityWallet", label: "Infinity Wallet"},
-];
 
 function isDefaultProviderName(name: string) {
   return /^provider_[a-z0-9]+$/.test(name ?? "");
@@ -124,8 +122,10 @@ function normalizeAndJoin(values: string[]) {
   return (values || []).map(item => `${item}`.trim()).filter(item => item !== "").join(",");
 }
 
-function getProviderSubTypeOptions(type: string) {
-  if (type === "Aliyun Captcha") {
+function getProviderSubTypeOptions(category: string, type: string) {
+  if (category === "OAuth" && type === "PayPal") {
+    return [{id: "Live", name: "Live"}, {id: "Sandbox", name: "Sandbox"}];
+  } else if (type === "Aliyun Captcha") {
     return [
       {id: "Embed", name: "Embed"},
       {id: "Popup", name: "Popup"},
@@ -136,10 +136,14 @@ function getProviderSubTypeOptions(type: string) {
     return [{id: "Site", name: "Site"}, {id: "Url", name: "Url"}];
   } else if (type === "MCP Scan") {
     return [{id: "Intranet Scan", name: "Intranet Scan"}];
-  } else if (type === "WeCom" || type === "Infoflow") {
+  } else if (type === "WeCom") {
     return [
       {id: "Internal", name: i18next.t("provider:Internal")},
       {id: "Third-party", name: i18next.t("provider:Third-party")},
+    ];
+  } else if (type === "Infoflow") {
+    return [
+      {id: "Internal", name: i18next.t("provider:Internal")},
     ];
   } else if (type === "WeChat") {
     return [
@@ -156,7 +160,9 @@ function getClientIdLabel(provider: any): Label {
       ? label(i18next.t("provider:Service ID identifier"), i18next.t("provider:Service ID identifier - Tooltip"))
       : label(i18next.t("provider:Client ID"), i18next.t("provider:Client ID - Tooltip"));
   } else if (provider.category === "Email") {
-    return label(i18next.t("signup:Username"), i18next.t("signup:Username - Tooltip"));
+    return ["Microsoft 365", "Microsoft Graph"].includes(provider.type)
+      ? label(i18next.t("provider:Client ID"), i18next.t("provider:Client ID - Tooltip"))
+      : label(i18next.t("signup:Username"), i18next.t("signup:Username - Tooltip"));
   } else if (provider.category === "SMS") {
     if (["Volc Engine SMS", "Amazon SNS", "Baidu Cloud SMS"].includes(provider.type)) {
       return label(i18next.t("general:Access key"), i18next.t("general:Access key - Tooltip"));
@@ -169,6 +175,9 @@ function getClientIdLabel(provider: any): Label {
     }
     return label(i18next.t("provider:Client ID"), i18next.t("provider:Client ID - Tooltip"));
   } else if (provider.category === "Captcha") {
+    if (provider.type === "ALTCHA") {
+      return label(i18next.t("provider:Api Key"), i18next.t("provider:Api Key - Tooltip"));
+    }
     return provider.type === "Aliyun Captcha"
       ? label(i18next.t("general:Access key"), i18next.t("general:Access key - Tooltip"))
       : label(i18next.t("provider:Site key"), i18next.t("provider:Site key - Tooltip"));
@@ -194,6 +203,12 @@ function getClientSecretLabel(provider: any): Label {
       ? label(i18next.t("provider:Service account JSON"), i18next.t("provider:Service account JSON - Tooltip"))
       : label(i18next.t("provider:Client secret"), i18next.t("provider:Client secret - Tooltip"));
   } else if (provider.category === "Email") {
+    if (["Microsoft 365", "Microsoft Graph"].includes(provider.type)) {
+      return label(i18next.t("provider:Client secret"), i18next.t("provider:Client secret - Tooltip"));
+    }
+    if (provider.type === "Gmail") {
+      return label(i18next.t("provider:Google JSON key"), i18next.t("provider:Google JSON key - Tooltip"));
+    }
     return ["Azure ACS", "SendGrid", "Resend"].includes(provider.type)
       ? label(i18next.t("provider:Secret key"), i18next.t("provider:Secret key - Tooltip"))
       : label(i18next.t("general:Password"), i18next.t("general:Password - Tooltip"));
@@ -253,6 +268,8 @@ function getClientSecret2Label(provider: any): Label {
     return label(i18next.t("provider:From name"), i18next.t("provider:From name - Tooltip"));
   } else if (provider.type === "Aliyun Captcha") {
     return label(i18next.t("provider:App key"), i18next.t("provider:App key - Tooltip"));
+  } else if (provider.type === "WeChat Pay") {
+    return label(i18next.t("provider:Public key ID"), i18next.t("provider:Public key ID - Tooltip"));
   }
   return label(i18next.t("provider:Client secret 2"), i18next.t("provider:Client secret 2 - Tooltip"));
 }
@@ -265,9 +282,14 @@ function getAppIdLabel(provider: any): Label | null {
     } else if (provider.type === "AzureADB2C") {
       return label(i18next.t("provider:User flow"), i18next.t("provider:User flow - Tooltip"));
     }
+  } else if (provider.category === "Notification" && provider.type === "Plugin") {
+    // the agent ID of the WeCom or DingTalk app that sends the sign-in confirmations
+    return label(i18next.t("provider:Agent ID"), i18next.t("provider:Agent ID - Tooltip"));
   } else if (provider.category === "SMS") {
     if (provider.type === "Twilio SMS" || provider.type === "Azure ACS") {
       return label(i18next.t("provider:Sender number"), i18next.t("provider:Sender number - Tooltip"));
+    } else if (provider.type === "Twilio Verify") {
+      return label(i18next.t("provider:Service SID"), i18next.t("provider:Service SID - Tooltip"));
     } else if (provider.type === "Tencent Cloud SMS") {
       return label(i18next.t("provider:App ID"), i18next.t("provider:App ID - Tooltip"));
     } else if (provider.type === "Volc Engine SMS") {
@@ -311,7 +333,7 @@ function getReceiverLabel(provider: any): Label | null {
 
 function hasClientIdRow(provider: any) {
   if ((provider.category === "Storage" && provider.type === "Google Cloud Storage") ||
-      (provider.category === "Email" && ["Azure ACS", "SendGrid", "Resend"].includes(provider.type)) ||
+      (provider.category === "Email" && ["Azure ACS", "SendGrid", "Resend", "Gmail"].includes(provider.type)) ||
       (provider.category === "Face ID" && provider.type === "Local UniFace") ||
       (provider.category === "Notification" && ["Line", "Telegram", "Bark", "Discord", "Slack", "Pushbullet", "Pushover", "Lark", "Microsoft Teams", "WeCom"].includes(provider.type))) {
     return false;
@@ -321,8 +343,8 @@ function hasClientIdRow(provider: any) {
 
 function hasCredentialRows(provider: any) {
   if ((provider.category === "Captcha" && provider.type === "Default") ||
-      provider.category === "Web3" ||
       provider.category === "MFA" ||
+      provider.category === "Audit" ||
       provider.category === "Log" ||
       provider.category === "Scan" ||
       (provider.category === "Storage" && provider.type === "Local File System") ||
@@ -388,6 +410,7 @@ export default function ProviderEditPage() {
   const organizations = useOrganizationOptions();
   const [providers, setProviders] = React.useState<any[]>([]);
   const [certs, setCerts] = React.useState<any[]>([]);
+  const [actions, setActions] = React.useState<any[]>([]);
   const [saving, setSaving] = React.useState(false);
 
   const [nameNotUserEdited, setNameNotUserEdited] = React.useState(false);
@@ -442,6 +465,18 @@ export default function ProviderEditPage() {
     getProviders(owner);
     getCerts(owner);
   }, [owner, getProviders, getCerts]);
+
+  const isPlugin = provider?.type === "Plugin";
+  React.useEffect(() => {
+    if (!isPlugin) {
+      return;
+    }
+    IntegrationBackend.getIntegrations(owner).then((res: any) => {
+      if (res.status === "ok") {
+        setActions((res.data ?? []).filter((integration: any) => integration.type === "action"));
+      }
+    });
+  }, [owner, isPlugin]);
 
   // the name/display name keep following category+type until the user types their own
   const initializedRef = React.useRef(false);
@@ -523,13 +558,13 @@ export default function ProviderEditPage() {
     patchProvider({userMapping});
   };
 
-  const save = async(exitAfterSave: boolean) => {
+  const save = async(exitAfterSave: boolean): Promise<boolean> => {
     if (provider === null) {
-      return;
+      return false;
     }
     const payload = Setting.deepCopy(provider);
     setSaving(true);
-    await submitEdit({
+    const saved = await submitEdit({
       mode,
       record: payload,
       add: (record) => ProviderBackend.addProvider(record),
@@ -542,7 +577,7 @@ export default function ProviderEditPage() {
           navigate("/providers");
         } else {
           const next = `/providers/${provider.owner}/${provider.name}`;
-          if (next !== window.location.pathname) {
+          if (next !== Setting.getRoutePath()) {
             navigate(next, {replace: true});
           }
         }
@@ -554,6 +589,22 @@ export default function ProviderEditPage() {
       },
     });
     setSaving(false);
+    return saved;
+  };
+
+  // the backend finds the provider to test by its saved name, so a new or renamed provider is saved first; the SMS
+  // and notification tests also read the rest of the settings from the saved provider, so they always save first
+  const saveAndTest = async(test: (saved: any) => Promise<any>, alwaysSave = false) => {
+    if (provider === null) {
+      return;
+    }
+    const payload = Setting.deepCopy(provider);
+    if (alwaysSave || mode === "add" || provider.name !== name || provider.owner !== owner) {
+      if (!await save(false)) {
+        return;
+      }
+    }
+    await test(payload);
   };
 
   const loadSamlConfiguration = (metadata: string) => {
@@ -676,7 +727,7 @@ export default function ProviderEditPage() {
   }
 
   const certOptions = certs.map((cert: any) => ({value: cert.name, label: cert.name}));
-  const subTypeOptions = getProviderSubTypeOptions(provider.type);
+  const subTypeOptions = getProviderSubTypeOptions(provider.category, provider.type);
 
   const onChangeCategory = (value: string) => {
     const patch: Record<string, any> = {category: value};
@@ -702,8 +753,6 @@ export default function ProviderEditPage() {
       defaultType = "PayPal";
     } else if (value === "Captcha") {
       defaultType = "Default";
-    } else if (value === "Web3") {
-      defaultType = "MetaMask";
     } else if (value === "Notification") {
       defaultType = "Telegram";
     } else if (value === "Face ID") {
@@ -716,6 +765,14 @@ export default function ProviderEditPage() {
     } else if (value === "ID Verification") {
       defaultType = "Jumio";
       patch.endpoint = "";
+    } else if (value === "Audit") {
+      defaultType = "Syslog";
+      patch.host = "";
+      patch.port = 514;
+      patch.method = "UDP";
+      patch.title = "auth";
+      patch.templateCode = "RFC 5424";
+      patch.state = "Enabled";
     } else if (value === "Log") {
       defaultType = "Casdoor Permission Log";
       patch.host = "";
@@ -760,6 +817,18 @@ export default function ProviderEditPage() {
     } else if (value === "Custom HTTP Email") {
       patch.endpoint = "https://example.com/send-custom-http-email";
       patch.method = "POST";
+    } else if (value === "Microsoft 365") {
+      patch.host = "smtp.office365.com";
+      patch.port = 587;
+      patch.customTokenUrl = "https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/token";
+      patch.scopes = "https://outlook.office365.com/.default";
+    } else if (value === "Microsoft Graph") {
+      patch.endpoint = "https://graph.microsoft.com/v1.0";
+      patch.customTokenUrl = "https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/token";
+      patch.scopes = "https://graph.microsoft.com/.default";
+    } else if (value === "Gmail") {
+      patch.host = "smtp.gmail.com";
+      patch.port = 587;
     } else if (value === "Custom HTTP") {
       patch.method = "GET";
       patch.title = "";
@@ -776,9 +845,14 @@ export default function ProviderEditPage() {
       }
     } else if (value === "Security Scan") {
       patch.subType = "Site";
+    } else if (value === "PayPal" && provider.category === "OAuth") {
+      patch.subType = "Live";
     } else if (value === "Aliyun Captcha") {
       // Popup stays opt-in: only Alibaba Cloud's traceless scenes require it
       patch.subType = "Embed";
+    } else if (value === "ALTCHA" && !provider.clientSecret) {
+      // the HMAC key Casdoor signs its own challenges with
+      patch.clientSecret = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, "0")).join("");
     }
     if (nameNotUserEdited) {
       patch.name = getAutoProviderName(provider.category, value, "");
@@ -865,14 +939,43 @@ export default function ProviderEditPage() {
     </React.Fragment>
   );
 
+  // an OAuth provider of type Plugin signs in through an installed action of kind "idp", its authorization URL is a
+  // template with {clientId}, {redirectUri}, {state} and {scope}
+  const renderOAuthPluginFields = () => (
+    <React.Fragment>
+      {renderActionRow()}
+      <FormRow labelKey="provider:Auth URL" tooltip={i18next.t("provider:Plugin auth URL - Tooltip")}>
+        <Input value={provider.customAuthUrl ?? ""} onChange={(e) => updateProviderField("customAuthUrl", e.target.value)} />
+      </FormRow>
+      <FormRow labelKey="provider:Scope">
+        <Input value={provider.scopes ?? ""} onChange={(e) => updateProviderField("scopes", e.target.value)} />
+      </FormRow>
+      <FormRow labelKey="general:Host">
+        <Input value={provider.host ?? ""} onChange={(e) => updateProviderField("host", e.target.value)} />
+      </FormRow>
+      <FormRow labelKey="system:License">
+        <EditionNotice edition="Enterprise" />
+      </FormRow>
+    </React.Fragment>
+  );
+
   const renderOAuthFields = () => (
     <React.Fragment>
+      {provider.type === "Plugin" ? renderOAuthPluginFields() : null}
       <FormRow labelKey="provider:Email regex">
         <Textarea rows={4} value={provider.emailRegex ?? ""} onChange={(e) => updateProviderField("emailRegex", e.target.value)} />
       </FormRow>
       <FormRow labelKey="provider:Enable proxy">
         <Switch checked={!!provider.enableProxy} onCheckedChange={(v) => updateProviderField("enableProxy", v)} />
       </FormRow>
+      <FormRow labelKey="provider:Keep tokens for agents">
+        <Switch checked={!!provider.enableVault} onCheckedChange={(v) => updateProviderField("enableVault", v)} />
+      </FormRow>
+      {provider.enableVault ? (
+        <FormRow labelKey="provider:Scopes for agents">
+          <Input value={provider.vaultScopes ?? ""} onChange={(e) => updateProviderField("vaultScopes", e.target.value)} />
+        </FormRow>
+      ) : null}
       {provider.type === "WeChat" ? (
         <React.Fragment>
           <FormRow labelKey="provider:Use WeChat Media Platform in PC">
@@ -908,6 +1011,11 @@ export default function ProviderEditPage() {
           tooltip={["AzureAD", "AzureADB2C"].includes(provider.type) ? i18next.t("provider:Tenant ID - Tooltip") : i18next.t("provider:Domain - Tooltip")}
         >
           <Input value={provider.domain ?? ""} onChange={(e) => updateProviderField("domain", e.target.value)} />
+        </FormRow>
+      ) : null}
+      {provider.category === "OAuth" && ["Okta", "Casdoor"].includes(provider.type) ? (
+        <FormRow labelKey="provider:Enable PKCE">
+          <Switch checked={!!provider.enablePkce} onCheckedChange={(v) => updateProviderField("enablePkce", v)} />
         </FormRow>
       ) : null}
       {provider.type === "Google" || provider.type === "Lark" ? (
@@ -978,17 +1086,17 @@ export default function ProviderEditPage() {
 
   const renderEmailFields = () => (
     <React.Fragment>
-      {["Custom HTTP Email", "SendGrid"].includes(provider.type) ? (
+      {["Custom HTTP Email", "SendGrid", "Microsoft Graph"].includes(provider.type) ? (
         <FormRow label={i18next.t("provider:Endpoint")} tooltip={i18next.t("provider:Region endpoint for Internet")}>
           <Input value={provider.endpoint ?? ""} onChange={(e) => updateProviderField("endpoint", e.target.value)} />
         </FormRow>
       ) : null}
-      {provider.type !== "Resend" ? (
+      {!["Resend", "Microsoft Graph"].includes(provider.type) ? (
         <FormRow label={i18next.t("general:Host")} tooltip={i18next.t("provider:Host - Tooltip")}>
           <Input value={provider.host ?? ""} onChange={(e) => updateProviderField("host", e.target.value)} />
         </FormRow>
       ) : null}
-      {!["Azure ACS", "SendGrid", "Resend"].includes(provider.type) ? (
+      {!["Azure ACS", "Custom HTTP Email", "SendGrid", "Resend", "Microsoft Graph"].includes(provider.type) ? (
         <React.Fragment>
           <FormRow label={i18next.t("general:Port")} tooltip={i18next.t("provider:Port - Tooltip")}>
             <Input type="number" value={provider.port ?? 0} onChange={(e) => updateProviderField("port", e.target.value)} />
@@ -1003,6 +1111,16 @@ export default function ProviderEditPage() {
                 {id: "Disable", name: i18next.t("general:Disable")},
               ]}
             />
+          </FormRow>
+        </React.Fragment>
+      ) : null}
+      {["Microsoft 365", "Microsoft Graph"].includes(provider.type) ? (
+        <React.Fragment>
+          <FormRow labelKey="provider:Token URL">
+            <Input value={provider.customTokenUrl ?? ""} onChange={(e) => updateProviderField("customTokenUrl", e.target.value)} />
+          </FormRow>
+          <FormRow labelKey="provider:Scope">
+            <Input value={provider.scopes ?? ""} onChange={(e) => updateProviderField("scopes", e.target.value)} />
           </FormRow>
         </React.Fragment>
       ) : null}
@@ -1028,7 +1146,7 @@ export default function ProviderEditPage() {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => updateProviderField("content", "You have requested a verification code at Casdoor. Here is your code: %s, please enter in 5 minutes. <reset-link>Or click %link to reset</reset-link>")}
+              onClick={() => updateProviderField("content", "You have requested a verification code at Casdoor. Here is your code: %s, please enter in 10 minutes. <reset-link>Or click %link to reset</reset-link>")}
             >
               {i18next.t("general:Reset to Default")} (Text)
             </Button>
@@ -1043,11 +1161,11 @@ export default function ProviderEditPage() {
               value={provider.content ?? ""}
               onChange={(v) => updateProviderField("content", v)}
             />
-            <div
-              className="overflow-auto rounded-md border bg-background p-3"
-              dangerouslySetInnerHTML={{
-                __html: String(provider.content ?? "").replace("%s", "123456").replace("%{user.friendlyName}", account ? Setting.getFriendlyUserName(account) : ""),
-              }}
+            <iframe
+              title="email-content-preview"
+              sandbox=""
+              className="h-[300px] w-full rounded-md border bg-background"
+              srcDoc={String(provider.content ?? "").replace("%s", "123456").replace("%{user.friendlyName}", account ? Setting.getFriendlyUserName(account) : "")}
             />
           </div>
         </div>
@@ -1077,9 +1195,11 @@ export default function ProviderEditPage() {
               value={provider.metadata ?? ""}
               onChange={(v) => updateProviderField("metadata", v)}
             />
-            <div
-              className="overflow-auto rounded-md border bg-background p-3"
-              dangerouslySetInnerHTML={{__html: String(provider.metadata ?? "").replace("%code", "123456").replace("%s", "123456")}}
+            <iframe
+              title="invitation-email-content-preview"
+              sandbox=""
+              className="h-[300px] w-full rounded-md border bg-background"
+              srcDoc={String(provider.metadata ?? "").replace("%code", "123456").replace("%s", "123456")}
             />
           </div>
         </div>
@@ -1092,14 +1212,14 @@ export default function ProviderEditPage() {
             placeholder={i18next.t("user:Input your email")}
             onChange={(e) => updateProviderField("receiver", e.target.value)}
           />
-          {!["Azure ACS", "SendGrid", "Resend"].includes(provider.type) ? (
-            <Button variant="outline" onClick={() => ProviderTest.connectSmtpServer(provider)}>
+          {!["Azure ACS", "Custom HTTP Email", "SendGrid", "Resend"].includes(provider.type) ? (
+            <Button variant="outline" disabled={saving} onClick={() => saveAndTest((saved) => ProviderTest.connectSmtpServer(saved))}>
               {i18next.t("provider:Test SMTP Connection")}
             </Button>
           ) : null}
           <Button
-            disabled={!Setting.isValidEmail(provider.receiver ?? "")}
-            onClick={() => ProviderTest.sendTestEmail(provider, provider.receiver)}
+            disabled={saving || !Setting.isValidEmail(provider.receiver ?? "")}
+            onClick={() => saveAndTest((saved) => ProviderTest.sendTestEmail(saved, saved.receiver))}
           >
             {i18next.t("provider:Send Testing Email")}
           </Button>
@@ -1108,8 +1228,29 @@ export default function ProviderEditPage() {
     </React.Fragment>
   );
 
+  // the actions of the provider's kind installed from the Marketplace, for a provider of type Plugin
+  const renderActionRow = () => {
+    if (provider.type !== "Plugin") {
+      return null;
+    }
+    const kinds: Record<string, string> = {"SMS": "sms", "Notification": "push", "OAuth": "idp", "ID Verification": "idv"};
+    const kind = kinds[provider.category] ?? "payment";
+    return (
+      <FormRow label={i18next.t("general:Action")} tooltip={i18next.t("provider:Action - Tooltip")}>
+        <SelectField
+          value={provider.subType ?? ""}
+          onChange={(v) => updateProviderField("subType", v)}
+          options={actions
+            .filter((integration: any) => getActionKind(parseBundle(integration.bundle)) === kind)
+            .map((integration: any) => ({id: integration.name, name: `${integration.displayName} (${integration.name})`}))}
+        />
+      </FormRow>
+    );
+  };
+
   const renderSmsFields = () => (
     <React.Fragment>
+      {renderActionRow()}
       {!SMS_PROVIDERS_WITHOUT_SIGN_NAME.includes(provider.type) ? (
         <FormRow labelKey="provider:Sign Name">
           <Input value={provider.signName ?? ""} onChange={(e) => updateProviderField("signName", e.target.value)} />
@@ -1118,6 +1259,11 @@ export default function ProviderEditPage() {
       {!SMS_PROVIDERS_WITHOUT_TEMPLATE_CODE.includes(provider.type) ? (
         <FormRow labelKey="provider:Template code">
           <Input value={provider.templateCode ?? ""} onChange={(e) => updateProviderField("templateCode", e.target.value)} />
+        </FormRow>
+      ) : null}
+      {provider.type === "Tencent Cloud SMS" ? (
+        <FormRow labelKey="provider:Template parameters" tooltip={i18next.t("provider:Template parameters - Tooltip")}>
+          <Input value={provider.templateParams ?? ""} placeholder="code" onChange={(e) => updateProviderField("templateParams", e.target.value)} />
         </FormRow>
       ) : null}
       {provider.type === "Custom HTTP SMS" ? (
@@ -1129,6 +1275,16 @@ export default function ProviderEditPage() {
           {provider.method !== "GET" ? (
             <FormRow labelKey="provider:HTTP body mapping" block>
               {renderSmsMappingInput()}
+            </FormRow>
+          ) : null}
+          {provider.method !== "GET" ? (
+            <FormRow labelKey="provider:HTTP body template" tooltip={i18next.t("provider:HTTP body template - Tooltip")} block>
+              <Textarea
+                rows={4}
+                value={provider.bodyTemplate ?? ""}
+                placeholder={"{\"to\": \"{phoneNumber}\", \"text\": \"{content}\", \"sender\": \"10004346\", \"templateId\": 5821}"}
+                onChange={(e) => updateProviderField("bodyTemplate", e.target.value)}
+              />
             </FormRow>
           ) : null}
           <FormRow labelKey="provider:Parameter">
@@ -1155,8 +1311,8 @@ export default function ProviderEditPage() {
             onChange={(e) => updateProviderField("receiver", e.target.value)}
           />
           <Button
-            disabled={!Setting.isValidPhone(provider.receiver ?? "") || (provider.type === "Custom HTTP SMS" && provider.endpoint === "")}
-            onClick={() => ProviderTest.sendTestSms(provider, "+" + Setting.getCountryCode(provider.content) + provider.receiver)}
+            disabled={saving || !Setting.isValidPhone(provider.receiver ?? "") || (provider.type === "Custom HTTP SMS" && provider.endpoint === "")}
+            onClick={() => saveAndTest((saved) => ProviderTest.sendTestSms(saved, "+" + Setting.getCountryCode(saved.content) + saved.receiver), true)}
           >
             {i18next.t("provider:Send Testing SMS")}
           </Button>
@@ -1169,6 +1325,7 @@ export default function ProviderEditPage() {
     const receiverLabel = getReceiverLabel(provider);
     return (
       <React.Fragment>
+        {renderActionRow()}
         {provider.type === "CUCloud" ? (
           <FormRow labelKey="provider:Region ID">
             <Input value={provider.regionId ?? ""} onChange={(e) => updateProviderField("regionId", e.target.value)} />
@@ -1205,7 +1362,7 @@ export default function ProviderEditPage() {
                 onChange={(e) => updateProviderField("receiver", e.target.value)}
               />
             ) : null}
-            <Button onClick={() => ProviderTest.sendTestNotification(provider)}>
+            <Button disabled={saving} onClick={() => saveAndTest((saved) => ProviderTest.sendTestNotification(saved), true)}>
               {i18next.t("provider:Send Testing Notification")}
             </Button>
           </div>
@@ -1227,6 +1384,59 @@ export default function ProviderEditPage() {
       </FormRow>
       <FormRow label={i18next.t("provider:Require Message-Authenticator")} tooltip={i18next.t("provider:Require Message-Authenticator - Tooltip")}>
         <Switch checked={!!provider.requireMessageAuthenticator} onCheckedChange={(v) => updateProviderField("requireMessageAuthenticator", v)} />
+      </FormRow>
+    </React.Fragment>
+  );
+
+  const onChangeSyslogProtocol = (value: string) => {
+    const patch: Record<string, any> = {method: value};
+    if (value === "TLS" && provider.port === 514) {
+      patch.port = 6514;
+    } else if (value !== "TLS" && provider.port === 6514) {
+      patch.port = 514;
+    }
+    patchProvider(patch);
+  };
+
+  const renderAuditFields = () => (
+    <React.Fragment>
+      <FormRow label={i18next.t("general:Host")} tooltip={i18next.t("provider:Host - Tooltip")}>
+        <Input value={provider.host ?? ""} placeholder="10.10.10.10" onChange={(e) => updateProviderField("host", e.target.value)} />
+      </FormRow>
+      <FormRow label={i18next.t("general:Port")} tooltip={i18next.t("provider:Port - Tooltip")}>
+        <Input type="number" value={provider.port ?? 0} onChange={(e) => updateProviderField("port", e.target.value)} />
+      </FormRow>
+      <FormRow label={i18next.t("provider:Protocol")} tooltip={i18next.t("provider:Protocol - Tooltip")}>
+        <SelectField
+          value={provider.method || "UDP"}
+          onChange={onChangeSyslogProtocol}
+          options={SYSLOG_PROTOCOLS.map((item) => ({id: item, name: item}))}
+        />
+      </FormRow>
+      <FormRow label={i18next.t("provider:Facility")} tooltip={i18next.t("provider:Facility - Tooltip")}>
+        <SelectField
+          value={provider.title || "auth"}
+          onChange={(v) => updateProviderField("title", v)}
+          options={SYSLOG_FACILITIES.map((item) => ({id: item, name: item}))}
+        />
+      </FormRow>
+      <FormRow label={i18next.t("resource:Format")} tooltip={i18next.t("provider:Format - Tooltip")}>
+        <SelectField
+          value={provider.templateCode || "RFC 5424"}
+          onChange={(v) => updateProviderField("templateCode", v)}
+          options={SYSLOG_FORMATS.map((item) => ({id: item, name: item}))}
+        />
+        {provider.templateCode === "CEF" || provider.templateCode === "LEEF" ? <EditionNotice edition="Enterprise" /> : null}
+      </FormRow>
+      <FormRow labelKey="general:State">
+        <SelectField
+          value={provider.state || "Enabled"}
+          onChange={(v) => updateProviderField("state", v)}
+          options={[
+            {id: "Enabled", name: i18next.t("general:Enabled")},
+            {id: "Disabled", name: i18next.t("general:Disabled")},
+          ]}
+        />
       </FormRow>
     </React.Fragment>
   );
@@ -1255,10 +1465,13 @@ export default function ProviderEditPage() {
               <SearchableSelect
                 value={provider.providerUrl ?? ""}
                 onChange={(v) => updateProviderField("providerUrl", v)}
-                options={storageProviders.map((item: any) => ({
-                  value: item.name,
-                  label: item.displayName || item.name,
-                }))}
+                options={[
+                  {value: "", label: i18next.t("general:None")},
+                  ...storageProviders.map((item: any) => ({
+                    value: item.name,
+                    label: item.displayName || item.name,
+                  })),
+                ]}
               />
             </FormRow>
           </React.Fragment>
@@ -1492,40 +1705,20 @@ export default function ProviderEditPage() {
           <SearchableSelect value={provider.cert ?? ""} onChange={(v) => updateProviderField("cert", v)} options={certOptions} />
         </FormRow>
       ) : null}
+      {provider.type === "WeChat Pay" ? (
+        <FormRow label={i18next.t("provider:Public key")} tooltip={i18next.t("provider:Public key ID - Tooltip")}>
+          <Textarea rows={4} value={provider.content ?? ""} onChange={(e) => updateProviderField("content", e.target.value)} />
+        </FormRow>
+      ) : null}
       {provider.type === "Alipay" ? (
         <FormRow labelKey="general:Root cert">
           <SearchableSelect value={provider.metadata ?? ""} onChange={(v) => updateProviderField("metadata", v)} options={certOptions} />
         </FormRow>
       ) : null}
-      {["GC", "FastSpring"].includes(provider.type) ? (
+      {renderActionRow()}
+      {["GC", "FastSpring", "Polar", "Plugin"].includes(provider.type) ? (
         <FormRow label={i18next.t("general:Host")} tooltip={i18next.t("provider:Host - Tooltip")}>
           <Input value={provider.host ?? ""} onChange={(e) => updateProviderField("host", e.target.value)} />
-        </FormRow>
-      ) : null}
-    </React.Fragment>
-  );
-
-  const getWalletValue = () => {
-    try {
-      const parsed = JSON.parse(provider.metadata);
-      return Array.isArray(parsed) ? parsed : ["injected"];
-    } catch {
-      return ["injected"];
-    }
-  };
-
-  const renderWeb3Fields = () => (
-    <React.Fragment>
-      <FormRow labelKey="provider:Enable proxy">
-        <Switch checked={!!provider.enableProxy} onCheckedChange={(v) => updateProviderField("enableProxy", v)} />
-      </FormRow>
-      {provider.type === "Web3Onboard" ? (
-        <FormRow labelKey="provider:Wallets">
-          <MultiSelect
-            value={getWalletValue()}
-            onChange={(options) => updateProviderField("metadata", JSON.stringify(options))}
-            options={WEB3_ONBOARD_WALLETS}
-          />
         </FormRow>
       ) : null}
     </React.Fragment>
@@ -1594,7 +1787,9 @@ export default function ProviderEditPage() {
       mode={mode}
       backTo="/providers"
       saving={saving}
-      onSave={save}
+      onSave={async(exitAfterSave) => {
+        await save(exitAfterSave);
+      }}
     >
       <FormRow labelKey="general:Name">
         <Input
@@ -1713,7 +1908,11 @@ export default function ProviderEditPage() {
             </FormRow>
           ) : null}
           <FormRow label={getClientSecretLabel(provider).label} tooltip={getClientSecretLabel(provider).tooltip}>
-            <Input value={provider.clientSecret ?? ""} onChange={(e) => updateProviderField("clientSecret", e.target.value)} />
+            {provider.category === "Email" && provider.type === "Gmail" ? (
+              <Textarea rows={4} value={provider.clientSecret ?? ""} onChange={(e) => updateProviderField("clientSecret", e.target.value)} />
+            ) : (
+              <Input value={provider.clientSecret ?? ""} onChange={(e) => updateProviderField("clientSecret", e.target.value)} />
+            )}
           </FormRow>
         </React.Fragment>
       ) : null}
@@ -1723,7 +1922,7 @@ export default function ProviderEditPage() {
           <FormRow label={getClientId2Label(provider).label} tooltip={getClientId2Label(provider).tooltip}>
             <Input value={provider.clientId2 ?? ""} onChange={(e) => updateProviderField("clientId2", e.target.value)} />
           </FormRow>
-          {["WeChat Pay", "CUCloud"].includes(provider.type) || (provider.category === "Email" && provider.type === "Azure ACS") ? null : (
+          {provider.type === "CUCloud" || (provider.category === "Email" && provider.type === "Azure ACS") ? null : (
             <FormRow label={getClientSecret2Label(provider).label} tooltip={getClientSecret2Label(provider).tooltip}>
               {provider.category === "OAuth" && provider.type === "Apple" ? (
                 <Textarea rows={4} value={provider.clientSecret2 ?? ""} onChange={(e) => updateProviderField("clientSecret2", e.target.value)} />
@@ -1745,16 +1944,33 @@ export default function ProviderEditPage() {
       {provider.category === "Email" ? renderEmailFields() : null}
       {provider.category === "SMS" ? renderSmsFields() : null}
       {provider.category === "MFA" ? renderMfaFields() : null}
+      {provider.category === "Audit" ? renderAuditFields() : null}
       {provider.category === "Log" ? renderLogFields() : null}
       {provider.category === "Scan" ? renderScanFields() : null}
       {provider.category === "SAML" ? renderSamlFields() : null}
       {provider.category === "Payment" ? renderPaymentFields() : null}
-      {provider.category === "Web3" ? renderWeb3Fields() : null}
       {provider.category === "Storage" ? renderStorageFields() : null}
       {provider.category === "Face ID" ? renderEndpointOnlyField() : null}
-      {provider.category === "ID Verification" ? renderEndpointOnlyField() : null}
+      {provider.category === "Captcha" && provider.type === "ALTCHA" ? (
+        <FormRow label={i18next.t("provider:Endpoint")} tooltip={i18next.t("provider:Endpoint - Tooltip")}>
+          <Input
+            value={provider.endpoint ?? ""}
+            placeholder="https://gatecha.example.com/api/v1"
+            onChange={(e) => updateProviderField("endpoint", e.target.value)}
+          />
+        </FormRow>
+      ) : null}
+      {provider.category === "ID Verification" && provider.type === "Plugin" ? (
+        <React.Fragment>
+          {renderActionRow()}
+          <FormRow labelKey="system:License">
+            <EditionNotice edition="Enterprise" />
+          </FormRow>
+        </React.Fragment>
+      ) : null}
+      {provider.category === "ID Verification" && provider.type !== "Plugin" ? renderEndpointOnlyField() : null}
 
-      {provider.category !== "Log" ? (
+      {provider.category !== "Log" && provider.category !== "Audit" ? (
         <FormRow block labelKey="provider:Provider URL">
           <Input value={provider.providerUrl ?? ""} onChange={(e) => updateProviderField("providerUrl", e.target.value)} />
         </FormRow>

@@ -579,9 +579,8 @@ func (p *DingtalkSyncerProvider) GetOriginalGroups() ([]*OriginalGroup, error) {
 		return nil, err
 	}
 
-	// deptIdSet: departments returned by recursive listsub. Used to decide whether
-	// dingtalk parent_id points to another synced group (in-org hierarchy) or should
-	// be treated as a top-level group under the Casdoor organization.
+	// Departments in this sync's scope. A department whose parent is out of scope
+	// becomes a top group (same rule as the WeCom adapter).
 	deptIdSet := map[int64]bool{}
 	for _, deptId := range deptIds {
 		deptIdSet[deptId] = true
@@ -619,11 +618,7 @@ func (p *DingtalkSyncerProvider) getDingtalkGroupId(deptId int64) string {
 	return util.GetId(p.Syncer.Organization, getDingtalkGroupName(deptId))
 }
 
-// dingtalkDepartmentToOriginalGroup converts DingTalk department to Casdoor OriginalGroup.
-//
-// ParentId stores the parent group's Name (dept_id string), not DisplayName. The groups
-// list API resolves parentName from that Name so the UI shows the human-readable department
-// title (e.g. "AI Infra组") in the "Parent group" column.
+// dingtalkDepartmentToOriginalGroup converts DingTalk department to Casdoor OriginalGroup
 func (p *DingtalkSyncerProvider) dingtalkDepartmentToOriginalGroup(dept *DingtalkDepartment, hasParent bool) *OriginalGroup {
 	deptIdStr := getDingtalkGroupName(dept.DeptId)
 
@@ -638,7 +633,7 @@ func (p *DingtalkSyncerProvider) dingtalkDepartmentToOriginalGroup(dept *Dingtal
 		DisplayName: dept.Name,    // Use actual name as display name
 		Description: "",           // DingTalk doesn't provide description
 		Type:        "department", // Mark as department type
-		ParentId:    parentId,     // Parent group Name (dept_id); UI label comes from parentName
+		ParentId:    parentId,     // Parent department's group name
 		Manager:     "",           // DingTalk doesn't provide manager in dept details
 		Email:       "",           // DingTalk doesn't provide email for departments
 	}

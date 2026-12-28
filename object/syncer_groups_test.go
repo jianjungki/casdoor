@@ -18,6 +18,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/casbin/casbin/v2"
+	casbinmodel "github.com/casbin/casbin/v2/model"
 	"github.com/casdoor/casdoor/util"
 	"github.com/xorm-io/xorm"
 )
@@ -93,7 +95,8 @@ func TestCalculateHashSyncedGroupNormalization(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			user := &OriginalUser{Name: "u1", Groups: tt.groups}
-			want := util.GetMd5Hash("u1|" + tt.value)
+			// managesForbidden() contributes the (unmapped) IsForbidden slot for DingTalk.
+			want := util.GetMd5Hash("u1||" + tt.value)
 			if got := syncer.calculateHash(user); got != want {
 				t.Fatalf("expected canonical hash %s, got %s", want, got)
 			}
@@ -125,7 +128,7 @@ func TestCalculateHashMappedGroupsOnce(t *testing.T) {
 				TableColumns: append([]*TableColumn{{Name: "userid", CasdoorName: "Name", IsHashed: true}}, tt.columns...),
 			}
 			user := &OriginalUser{Name: "u1", Groups: []string{"test-org/100"}}
-			want := util.GetMd5Hash("u1|test-org/100")
+			want := util.GetMd5Hash("u1||test-org/100")
 			if got := syncer.calculateHash(user); got != want {
 				t.Fatalf("groups must be hashed exactly once: expected %s, got %s", want, got)
 			}
@@ -141,7 +144,7 @@ func TestCalculateHashLarkPreservesLegacyHash(t *testing.T) {
 	}
 	provider := &LarkSyncerProvider{Syncer: syncer}
 	user := provider.larkUserToOriginalUser(&LarkUser{UserId: "u1"})
-	want := util.GetMd5Hash("u1")
+	want := util.GetMd5Hash("u1|")
 	if got := syncer.calculateHash(user); got != want {
 		t.Fatalf("Lark must retain its pre-migration hash: expected %s, got %s", want, got)
 	}
@@ -169,6 +172,32 @@ func TestUpdateUserForOriginalFieldsGroups(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	modelText := `[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act
+
+[role_definition]
+g = _, _
+
+[policy_effect]
+e = some(where (p.eft == allow))
+
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act`
+	model, err := casbinmodel.NewModelFromString(modelText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enforcer, err := casbin.NewSyncedEnforcer(model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousUserEnforcer := userEnforcer
+	userEnforcer = NewUserGroupEnforcer(enforcer)
+	t.Cleanup(func() { userEnforcer = previousUserEnforcer })
+
 	for i, tt := range []struct {
 		name         string
 		syncerType   string
@@ -178,7 +207,9 @@ func TestUpdateUserForOriginalFieldsGroups(t *testing.T) {
 	}{
 		{name: "DingTalk", syncerType: "DingTalk", groups: []string{" new "}, want: []string{"test-org/new"}},
 		{name: "WeCom mapped groups", syncerType: "WeCom", groups: []string{"new"}, want: []string{"test-org/new"}, mappedGroups: true},
-		{name: "Google Workspace mapped groups", syncerType: "Google Workspace", groups: []string{"team@example.com"}, want: []string{"test-org/team@example.com"}, mappedGroups: true},
+		// Google Workspace memberships are reconciled by syncUserGroups() after the user
+		// updates, so this direct update must leave the existing groups alone.
+		{name: "Google Workspace deferred groups", syncerType: "Google Workspace", groups: []string{"team@example.com"}, want: []string{"test-org/local-group"}, mappedGroups: true},
 		{name: "DingTalk removal", syncerType: "DingTalk"},
 		{name: "Lark preserves local groups", syncerType: "Lark", want: []string{"test-org/local-group"}},
 	} {

@@ -16,6 +16,8 @@ package object
 
 import (
 	"fmt"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/casdoor/casdoor/util"
@@ -28,6 +30,7 @@ type DynamicClientRegistrationRequest struct {
 	GrantTypes              []string `json:"grant_types,omitempty"`
 	ResponseTypes           []string `json:"response_types,omitempty"`
 	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method,omitempty"`
+	JwksUri                 string   `json:"jwks_uri,omitempty"`
 	ApplicationType         string   `json:"application_type,omitempty"`
 	Contacts                []string `json:"contacts,omitempty"`
 	LogoUri                 string   `json:"logo_uri,omitempty"`
@@ -48,6 +51,7 @@ type DynamicClientRegistrationResponse struct {
 	GrantTypes              []string `json:"grant_types,omitempty"`
 	ResponseTypes           []string `json:"response_types,omitempty"`
 	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method,omitempty"`
+	JwksUri                 string   `json:"jwks_uri,omitempty"`
 	ApplicationType         string   `json:"application_type,omitempty"`
 	Contacts                []string `json:"contacts,omitempty"`
 	LogoUri                 string   `json:"logo_uri,omitempty"`
@@ -66,7 +70,7 @@ type DcrError struct {
 }
 
 // RegisterDynamicClient creates a new application based on DCR request (RFC 7591)
-func RegisterDynamicClient(req *DynamicClientRegistrationRequest, organization string, registrationClientUri string) (*DynamicClientRegistrationResponse, *DcrError, error) {
+func RegisterDynamicClient(req *DynamicClientRegistrationRequest, organization string, registrationClientUri string, lang string) (*DynamicClientRegistrationResponse, *DcrError, error) {
 	// Validate organization exists and has DCR enabled
 	org, err := GetOrganization(util.GetId("admin", organization))
 	if err != nil {
@@ -83,8 +87,16 @@ func RegisterDynamicClient(req *DynamicClientRegistrationRequest, organization s
 	if org.DcrPolicy == "" || org.DcrPolicy == "disabled" {
 		return nil, &DcrError{
 			Error:            "invalid_client_metadata",
-			ErrorDescription: "dynamic client registration is disabled for this organization",
+			ErrorDescription: fmt.Sprintf("dynamic client registration is disabled for the organization %s, an administrator can turn on \"Enable dynamic client registration\" in its settings, or register the client as an application in the console and give its client ID to the client", organization),
 		}, nil
+	}
+
+	// an organization that named a default application which cannot be loaded would register clients
+	// with hardcoded defaults instead of its own settings, so the registration fails instead
+	if org.DefaultApplication != "" {
+		if _, err = GetDefaultApplication(util.GetId(org.Owner, org.Name)); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	// Validate required fields
@@ -93,6 +105,9 @@ func RegisterDynamicClient(req *DynamicClientRegistrationRequest, organization s
 			Error:            "invalid_redirect_uri",
 			ErrorDescription: "redirect_uris is required and must contain at least one URI",
 		}, nil
+	}
+	if dcrErr := checkDcrClientMetadata(req); dcrErr != nil {
+		return nil, dcrErr, nil
 	}
 
 	// Set defaults
@@ -116,80 +131,23 @@ func RegisterDynamicClient(req *DynamicClientRegistrationRequest, organization s
 		req.ApplicationType = "web"
 	}
 
-	// Generate unique application name
-	randomName := util.GetRandomName()
-	appName := fmt.Sprintf("dcr_%s", randomName)
-
-	// Inherit providers, signin methods, and branding from the organization's default application
-	// so that DCR-registered apps have a working sign-in method and correct branding out of the box.
-	var inheritedProviders []*ProviderItem
-	var inheritedSigninMethods []*SigninMethod
-	var inheritedLogo, inheritedFooterHtml, inheritedFormCss string
-	var inheritedThemeData *ThemeData
-	var inheritedSigninItems []*SigninItem
-	var inheritedEnableSigninSession, inheritedEnableWebAuthn bool
-	defaultApp, err := GetDefaultApplication(util.GetId("admin", organization))
-	if err == nil && defaultApp != nil {
-		inheritedProviders = defaultApp.Providers
-		inheritedSigninMethods = defaultApp.SigninMethods
-		inheritedLogo = defaultApp.Logo
-		inheritedThemeData = defaultApp.ThemeData
-		inheritedFooterHtml = defaultApp.FooterHtml
-		inheritedFormCss = defaultApp.FormCss
-		inheritedSigninItems = defaultApp.SigninItems
-		inheritedEnableSigninSession = defaultApp.EnableSigninSession
-		inheritedEnableWebAuthn = defaultApp.EnableWebAuthn
+	reusedApplication, err := getReusableDynamicClient(req, org)
+	if err != nil {
+		return nil, nil, err
+	}
+	if reusedApplication != nil {
+		return getReusedDynamicClientResponse(reusedApplication, req), nil, nil
 	}
 
-	// Create Application object
-	// Note: DCR applications are created under "admin" owner by default
-	// This can be made configurable in future versions
-	clientId := util.GenerateClientId()
-	clientSecret := util.GenerateClientSecret()
 	registrationAccessToken := util.GenerateClientSecret()
-	createdTime := util.GetCurrentTime()
-
-	application := &Application{
-		Owner:                   "admin",
-		Name:                    appName,
-		Organization:            organization,
-		CreatedTime:             createdTime,
-		DisplayName:             req.ClientName,
-		Category:                "Agent",
-		Type:                    "MCP",
-		Scopes:                  []*ScopeItem{},
-		Logo:                    firstNonEmpty(req.LogoUri, inheritedLogo),
-		ThemeData:               inheritedThemeData,
-		FooterHtml:              inheritedFooterHtml,
-		FormCss:                 inheritedFormCss,
-		SigninItems:             inheritedSigninItems,
-		HomepageUrl:             req.ClientUri,
-		ClientId:                clientId,
-		ClientSecret:            clientSecret,
-		RedirectUris:            req.RedirectUris,
-		GrantTypes:              req.GrantTypes,
-		EnablePassword:          true,
-		EnableSignUp:            false,
-		DisableSignin:           false,
-		EnableSigninSession:     inheritedEnableSigninSession,
-		EnableCodeSignin:        true,
-		EnableAutoSignin:        false,
-		EnableWebAuthn:          inheritedEnableWebAuthn,
-		TokenFormat:             org.DefaultTokenFormat,
-		TokenFields:             org.DefaultTokenFields,
-		ExpireInHours:           168,
-		RefreshExpireInHours:    168,
-		CookieExpireInHours:     720,
-		FormOffset:              2,
-		Tags:                    []string{"dcr"},
-		TermsOfUse:              req.TosUri,
-		Providers:               inheritedProviders,
-		SigninMethods:           inheritedSigninMethods,
-		RegistrationAccessToken: registrationAccessToken,
-	}
+	application := newDynamicClientApplication(req, org, "dcr")
+	application.RegistrationAccessToken = registrationAccessToken
+	setPrivateKeyJwtCredential(application, req)
+	clientId := application.ClientId
+	clientSecret := application.ClientSecret
 
 	// Add the application
-	affected, err := AddApplication(application)
+	affected, err := AddApplication(application, lang)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -198,6 +156,10 @@ func RegisterDynamicClient(req *DynamicClientRegistrationRequest, organization s
 			Error:            "invalid_client_metadata",
 			ErrorDescription: "failed to create client application",
 		}, nil
+	}
+
+	if req.TokenEndpointAuthMethod == "none" {
+		clientSecret = ""
 	}
 
 	// Build response
@@ -211,6 +173,7 @@ func RegisterDynamicClient(req *DynamicClientRegistrationRequest, organization s
 		GrantTypes:              req.GrantTypes,
 		ResponseTypes:           req.ResponseTypes,
 		TokenEndpointAuthMethod: req.TokenEndpointAuthMethod,
+		JwksUri:                 req.JwksUri,
 		ApplicationType:         req.ApplicationType,
 		Contacts:                req.Contacts,
 		LogoUri:                 req.LogoUri,
@@ -223,6 +186,198 @@ func RegisterDynamicClient(req *DynamicClientRegistrationRequest, organization s
 	}
 
 	return response, nil, nil
+}
+
+// getReusableDynamicClient finds the application that the same public client registered before. A client such as
+// Claude Code registers again whenever it has lost its registration or listens on a new loopback port, and each
+// registration would otherwise leave an application behind. Only public clients are reused: they have no secret, so
+// the registrant gets nothing it couldn't register itself. A confidential client always gets a new application,
+// because reusing one would hand its secret to anyone who knows its name and redirect URIs.
+func getReusableDynamicClient(req *DynamicClientRegistrationRequest, org *Organization) (*Application, error) {
+	if req.TokenEndpointAuthMethod != "none" || strings.HasPrefix(req.ClientName, "DCR Client ") {
+		return nil, nil
+	}
+
+	applications := []*Application{}
+	err := ormer.Engine.Where("owner = ? and organization = ? and display_name = ? and token_endpoint_auth_method = ?", "admin", org.Name, req.ClientName, "none").Desc("created_time").Find(&applications)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, application := range applications {
+		if util.InSlice(application.Tags, "dcr") && isSameStringSet(getDcrRedirectUriKeys(application.RedirectUris), getDcrRedirectUriKeys(req.RedirectUris)) && isSameStringSet(application.GrantTypes, req.GrantTypes) {
+			return application, nil
+		}
+	}
+	return nil, nil
+}
+
+// getDcrRedirectUriKeys leaves out the port of a loopback redirect URI, which any port matches (RFC 8252)
+func getDcrRedirectUriKeys(redirectUris []string) []string {
+	res := []string{}
+	for _, redirectUri := range redirectUris {
+		uri, err := url.Parse(redirectUri)
+		if err == nil && uri.Scheme == "http" && isSameLoopbackHost(uri, uri) {
+			uri.Host = uri.Hostname()
+			redirectUri = uri.String()
+		}
+		res = append(res, redirectUri)
+	}
+	return res
+}
+
+func isSameStringSet(a []string, b []string) bool {
+	setA := map[string]bool{}
+	for _, item := range a {
+		setA[item] = true
+	}
+	setB := map[string]bool{}
+	for _, item := range b {
+		setB[item] = true
+	}
+	if len(setA) != len(setB) {
+		return false
+	}
+	for item := range setA {
+		if !setB[item] {
+			return false
+		}
+	}
+	return true
+}
+
+// getReusedDynamicClientResponse answers a registration with an application registered before. It has no
+// registration access token, which would let the registrant change the redirect URIs of a client others use.
+func getReusedDynamicClientResponse(application *Application, req *DynamicClientRegistrationRequest) *DynamicClientRegistrationResponse {
+	return &DynamicClientRegistrationResponse{
+		ClientId:                application.ClientId,
+		ClientIdIssuedAt:        util.String2Time(application.CreatedTime).Unix(),
+		ClientSecretExpiresAt:   0,
+		ClientName:              application.DisplayName,
+		RedirectUris:            req.RedirectUris,
+		GrantTypes:              application.GrantTypes,
+		ResponseTypes:           req.ResponseTypes,
+		TokenEndpointAuthMethod: "none",
+		ApplicationType:         req.ApplicationType,
+		Contacts:                req.Contacts,
+		LogoUri:                 application.Logo,
+		ClientUri:               application.HomepageUrl,
+		PolicyUri:               application.PrivacyPolicy,
+		TosUri:                  application.TermsOfUse,
+		Scope:                   req.Scope,
+	}
+}
+
+// unusedDynamicClientDays is how long an application that a client registered by itself is kept without any token.
+// Expired tokens are deleted 30 days after they expire, so such an application was either never signed in to, or not
+// for months. A client whose registration is gone registers again.
+const unusedDynamicClientDays = 90
+
+// CleanupUnusedDynamicClients deletes the applications that clients registered by themselves and nobody uses
+func CleanupUnusedDynamicClients() error {
+	cutoffTime := time.Now().AddDate(0, 0, -unusedDynamicClientDays).Format(time.RFC3339)
+	applications := []*Application{}
+	err := ormer.Engine.Cols("owner", "name", "organization", "created_time", "tags").Where("owner = ? and created_time < ? and tags like ?", "admin", cutoffTime, "%\"dcr\"%").Find(&applications)
+	if err != nil {
+		return err
+	}
+
+	for _, application := range applications {
+		if !util.InSlice(application.Tags, "dcr") {
+			continue
+		}
+
+		count, err := ormer.Engine.Where("application = ?", application.Name).Count(&Token{})
+		if err != nil {
+			return err
+		}
+		if count != 0 {
+			continue
+		}
+
+		_, err = deleteApplication(application)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Deleted the unused dynamically registered application: %s | Organization: %s | Created: %s\n", application.Name, application.Organization, application.CreatedTime)
+	}
+	return nil
+}
+
+// newDynamicClientApplication builds an application for a client that registers itself, tagged with the way it registered
+func newDynamicClientApplication(req *DynamicClientRegistrationRequest, org *Organization, tag string) *Application {
+	appName := fmt.Sprintf("%s_%s", tag, util.GetRandomName())
+
+	// Inherit providers, signin methods, and branding from the organization's default application
+	// so that DCR-registered apps have a working sign-in method and correct branding out of the box.
+	var inheritedProviders []*ProviderItem
+	var inheritedSigninMethods []*SigninMethod
+	var inheritedLogo, inheritedFooterHtml, inheritedFormCss, inheritedCert, inheritedTokenSigningMethod string
+	var inheritedThemeData *ThemeData
+	var inheritedSigninItems []*SigninItem
+	var inheritedEnableSigninSession, inheritedEnableWebAuthn bool
+	defaultApp, err := GetDefaultApplication(util.GetId(org.Owner, org.Name))
+	if err == nil && defaultApp != nil {
+		inheritedProviders = defaultApp.Providers
+		inheritedSigninMethods = defaultApp.SigninMethods
+		inheritedCert = defaultApp.Cert
+		inheritedTokenSigningMethod = defaultApp.TokenSigningMethod
+		inheritedLogo = defaultApp.Logo
+		inheritedThemeData = defaultApp.ThemeData
+		inheritedFooterHtml = defaultApp.FooterHtml
+		inheritedFormCss = defaultApp.FormCss
+		inheritedSigninItems = defaultApp.SigninItems
+		inheritedEnableSigninSession = defaultApp.EnableSigninSession
+		inheritedEnableWebAuthn = defaultApp.EnableWebAuthn
+	}
+
+	expireInHours, refreshExpireInHours, cookieExpireInHours := getDcrTokenLifetimes(defaultApp)
+
+	// Create Application object
+	// Note: DCR applications are created under "admin" owner by default
+	// This can be made configurable in future versions
+	return &Application{
+		Owner:                "admin",
+		Name:                 appName,
+		Organization:         org.Name,
+		CreatedTime:          util.GetCurrentTime(),
+		DisplayName:          req.ClientName,
+		Category:             "Agent",
+		Type:                 "MCP",
+		Scopes:               []*ScopeItem{},
+		Logo:                 firstNonEmpty(req.LogoUri, inheritedLogo),
+		ThemeData:            inheritedThemeData,
+		FooterHtml:           inheritedFooterHtml,
+		FormCss:              inheritedFormCss,
+		SigninItems:          inheritedSigninItems,
+		HomepageUrl:          req.ClientUri,
+		ClientId:             util.GenerateClientId(),
+		ClientSecret:         util.GenerateClientSecret(),
+		RedirectUris:         req.RedirectUris,
+		GrantTypes:           req.GrantTypes,
+		EnablePassword:       true,
+		EnableSignUp:         false,
+		DisableSignin:        false,
+		EnableSigninSession:  inheritedEnableSigninSession,
+		EnableCodeSignin:     true,
+		EnableAutoSignin:     false,
+		EnableWebAuthn:       inheritedEnableWebAuthn,
+		Cert:                 inheritedCert,
+		TokenSigningMethod:   inheritedTokenSigningMethod,
+		TokenFormat:          org.DefaultTokenFormat,
+		TokenFields:          org.DefaultTokenFields,
+		ExpireInHours:        expireInHours,
+		RefreshExpireInHours: refreshExpireInHours,
+		CookieExpireInHours:  cookieExpireInHours,
+		FormOffset:           2,
+		Tags:                 []string{tag},
+		TermsOfUse:           req.TosUri,
+		PrivacyPolicy:        req.PolicyUri,
+		Providers:            inheritedProviders,
+		SigninMethods:        inheritedSigninMethods,
+
+		TokenEndpointAuthMethod: req.TokenEndpointAuthMethod,
+	}
 }
 
 // GetDynamicClientByToken finds a DCR application by clientId and validates the registration access token
@@ -242,18 +397,30 @@ func GetDynamicClientByToken(clientId, bearerToken string) (*Application, *DcrEr
 
 // GetDynamicClientRegistrationResponse builds a RFC 7592 read response from an application
 func GetDynamicClientRegistrationResponse(app *Application, registrationClientUri string) *DynamicClientRegistrationResponse {
+	tokenEndpointAuthMethod, jwksUri, clientSecret := app.TokenEndpointAuthMethod, "", app.ClientSecret
+	if credential := getPrivateKeyJwtCredential(app); credential != nil {
+		tokenEndpointAuthMethod, jwksUri = "private_key_jwt", credential.JwksUri
+	} else if tokenEndpointAuthMethod == "" || tokenEndpointAuthMethod == "private_key_jwt" {
+		tokenEndpointAuthMethod = "client_secret_basic"
+	}
+	if tokenEndpointAuthMethod == "none" {
+		clientSecret = ""
+	}
+
 	return &DynamicClientRegistrationResponse{
 		ClientId:                app.ClientId,
-		ClientSecret:            app.ClientSecret,
+		ClientSecret:            clientSecret,
 		ClientIdIssuedAt:        0,
 		ClientSecretExpiresAt:   0,
 		ClientName:              app.DisplayName,
 		RedirectUris:            app.RedirectUris,
 		GrantTypes:              app.GrantTypes,
-		TokenEndpointAuthMethod: "client_secret_basic",
+		TokenEndpointAuthMethod: tokenEndpointAuthMethod,
+		JwksUri:                 jwksUri,
 		ApplicationType:         "web",
 		LogoUri:                 app.Logo,
 		ClientUri:               app.HomepageUrl,
+		PolicyUri:               app.PrivacyPolicy,
 		TosUri:                  app.TermsOfUse,
 		RegistrationClientUri:   fmt.Sprintf("%s/%s", registrationClientUri, app.ClientId),
 		RegistrationAccessToken: app.RegistrationAccessToken,
@@ -267,6 +434,9 @@ func UpdateDynamicClient(app *Application, req *DynamicClientRegistrationRequest
 			Error:            "invalid_redirect_uri",
 			ErrorDescription: "redirect_uris is required and must contain at least one URI",
 		}, nil
+	}
+	if dcrErr := checkDcrClientMetadata(req); dcrErr != nil {
+		return nil, dcrErr, nil
 	}
 
 	app.DisplayName = firstNonEmpty(req.ClientName, app.DisplayName)
@@ -283,6 +453,11 @@ func UpdateDynamicClient(app *Application, req *DynamicClientRegistrationRequest
 	if req.TosUri != "" {
 		app.TermsOfUse = req.TosUri
 	}
+	if req.PolicyUri != "" {
+		app.PrivacyPolicy = req.PolicyUri
+	}
+	app.TokenEndpointAuthMethod = firstNonEmpty(req.TokenEndpointAuthMethod, "client_secret_basic")
+	setPrivateKeyJwtCredential(app, req)
 
 	_, err := UpdateApplication(util.GetId(app.Owner, app.Name), app, true, "", nil)
 	if err != nil {
@@ -301,5 +476,126 @@ func DeleteDynamicClient(app *Application) *DcrError {
 	if !affected {
 		return &DcrError{Error: "server_error", ErrorDescription: "failed to delete client"}
 	}
+
+	err = ExpireTokensByApplication(app.Owner, app.Name)
+	if err != nil {
+		return &DcrError{Error: "server_error", ErrorDescription: err.Error()}
+	}
 	return nil
+}
+
+func getDcrTokenLifetimes(defaultApp *Application) (float64, float64, int64) {
+	expireInHours, refreshExpireInHours, cookieExpireInHours := 168.0, 720.0, int64(720)
+	if defaultApp == nil {
+		return expireInHours, refreshExpireInHours, cookieExpireInHours
+	}
+
+	if defaultApp.ExpireInHours > 0 {
+		expireInHours = defaultApp.ExpireInHours
+	}
+	if defaultApp.RefreshExpireInHours > 0 {
+		refreshExpireInHours = defaultApp.RefreshExpireInHours
+	}
+	if defaultApp.CookieExpireInHours > 0 {
+		cookieExpireInHours = defaultApp.CookieExpireInHours
+	}
+	return expireInHours, refreshExpireInHours, cookieExpireInHours
+}
+
+var dcrGrantTypes = []string{"authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code", "urn:ietf:params:oauth:grant-type:jwt-bearer"}
+
+var dcrTokenEndpointAuthMethods = []string{"client_secret_basic", "client_secret_post", "private_key_jwt", "none"}
+
+func checkDcrClientMetadata(req *DynamicClientRegistrationRequest) *DcrError {
+	for _, redirectUri := range req.RedirectUris {
+		if isScriptUrl(redirectUri) {
+			return &DcrError{
+				Error:            "invalid_redirect_uri",
+				ErrorDescription: fmt.Sprintf("the redirect URI: %s is not allowed", redirectUri),
+			}
+		}
+	}
+
+	for _, uri := range []string{req.LogoUri, req.ClientUri, req.PolicyUri, req.TosUri} {
+		if uri != "" && !isHttpUrl(uri) {
+			return &DcrError{
+				Error:            "invalid_client_metadata",
+				ErrorDescription: fmt.Sprintf("the URI: %s must be an http or https URL", uri),
+			}
+		}
+	}
+
+	if req.TokenEndpointAuthMethod != "" && !util.InSlice(dcrTokenEndpointAuthMethods, req.TokenEndpointAuthMethod) {
+		return &DcrError{
+			Error:            "invalid_client_metadata",
+			ErrorDescription: fmt.Sprintf("the token_endpoint_auth_method: %s is not supported", req.TokenEndpointAuthMethod),
+		}
+	}
+	if req.TokenEndpointAuthMethod == "private_key_jwt" && !strings.HasPrefix(req.JwksUri, "https://") {
+		return &DcrError{
+			Error:            "invalid_client_metadata",
+			ErrorDescription: "the token_endpoint_auth_method: private_key_jwt requires a jwks_uri with https",
+		}
+	}
+
+	grantTypes := []string{}
+	for _, grantType := range req.GrantTypes {
+		if util.InSlice(dcrGrantTypes, grantType) {
+			grantTypes = append(grantTypes, grantType)
+		}
+	}
+	req.GrantTypes = grantTypes
+	return nil
+}
+
+func isDynamicClient(application *Application) bool {
+	return util.InSlice(application.Tags, "dcr") || util.InSlice(application.Tags, cimdTag)
+}
+
+func getPrivateKeyJwtCredential(application *Application) *FederatedCredential {
+	for _, credential := range application.FederatedCredentials {
+		if credential != nil && credential.Issuer == application.ClientId {
+			return credential
+		}
+	}
+	return nil
+}
+
+// setPrivateKeyJwtCredential trusts the keys at the jwks_uri of a client using private_key_jwt (RFC 7523)
+// as a federated credential whose issuer and subject are the client ID, which client_assertion is checked against
+func setPrivateKeyJwtCredential(application *Application, req *DynamicClientRegistrationRequest) {
+	credentials := []*FederatedCredential{}
+	for _, credential := range application.FederatedCredentials {
+		if credential != nil && credential.Issuer != application.ClientId {
+			credentials = append(credentials, credential)
+		}
+	}
+
+	if req.TokenEndpointAuthMethod == "private_key_jwt" {
+		credentials = append(credentials, &FederatedCredential{
+			Issuer:  application.ClientId,
+			JwksUri: req.JwksUri,
+			Subject: application.ClientId,
+		})
+	}
+	application.FederatedCredentials = credentials
+}
+
+func isScriptUrl(rawUrl string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawUrl))
+	if err != nil {
+		return true
+	}
+
+	scheme := strings.ToLower(u.Scheme)
+	return scheme == "javascript" || scheme == "data" || scheme == "vbscript"
+}
+
+func isHttpUrl(rawUrl string) bool {
+	u, err := url.Parse(rawUrl)
+	if err != nil {
+		return false
+	}
+
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }

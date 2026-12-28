@@ -1,7 +1,10 @@
 import * as React from "react";
 import i18next from "i18next";
+import {ChevronRight} from "lucide-react";
 import {Badge} from "@/components/ui/badge";
+import {Link} from "react-router-dom";
 import {Button} from "@/components/ui/button";
+import {Collapsible, CollapsibleContent, CollapsibleTrigger} from "@/components/ui/collapsible";
 import {GridCards, type GridCardItem} from "@/components/common/GridCards";
 import {Loading} from "@/components/common/Loading";
 import {PageHeader} from "@/components/crud/PageHeader";
@@ -79,7 +82,7 @@ export default function AppListPage() {
         selectedTags.every((tag) => Array.isArray(application.tags) && application.tags.includes(tag)),
       );
 
-  const items: GridCardItem[] = filtered.map((application: any) => ({
+  const toCard = (application: any): GridCardItem => ({
     // the card opens the application itself, not Casdoor's sign-in page
     link: resolveAppLink(application, account),
     name: application.displayName || application.name,
@@ -90,11 +93,38 @@ export default function AppListPage() {
       color: tagColor(tag),
     })),
     isExternal: true,
-  }));
+  });
+
+  // applications are already sorted by order, so a group comes where its first application would
+  const groups: {name: string; applications: any[]}[] = [];
+  const ungrouped: any[] = [];
+  for (const application of filtered) {
+    const name = (application.group ?? "").trim();
+    if (name === "") {
+      ungrouped.push(application);
+      continue;
+    }
+    const group = groups.find((g) => g.name === name);
+    if (group) {
+      group.applications.push(application);
+    } else {
+      groups.push({name, applications: [application]});
+    }
+  }
+  if (groups.length > 0 && ungrouped.length > 0) {
+    groups.push({name: "", applications: ungrouped});
+  }
 
   return (
     <div className="space-y-4">
-      <PageHeader title={i18next.t("general:Apps")} />
+      <PageHeader
+        title={i18next.t("general:Apps")}
+        actions={account?.organization?.portal?.enabled ? (
+          <Button asChild variant="outline" size="sm">
+            <Link to="/portal">{i18next.t("portal:Open the portal")}</Link>
+          </Button>
+        ) : null}
+      />
       {allTags.length > 0 ? (
         <div className="flex flex-wrap gap-2">
           {allTags.map((tag) => {
@@ -120,7 +150,22 @@ export default function AppListPage() {
           ) : null}
         </div>
       ) : null}
-      <GridCards items={items} />
+      {groups.length === 0 ? (
+        <GridCards items={filtered.map(toCard)} />
+      ) : (
+        groups.map((group) => (
+          <Collapsible key={group.name} defaultOpen className="space-y-3">
+            <CollapsibleTrigger className="group flex items-center gap-1.5 text-sm font-semibold">
+              <ChevronRight className="h-4 w-4 transition-transform group-data-[state=open]:rotate-90" />
+              <span>{group.name || i18next.t("application:Other apps")}</span>
+              <span className="font-normal text-muted-foreground">{group.applications.length}</span>
+            </CollapsibleTrigger>
+            <CollapsibleContent>
+              <GridCards items={group.applications.map(toCard)} />
+            </CollapsibleContent>
+          </Collapsible>
+        ))
+      )}
     </div>
   );
 }

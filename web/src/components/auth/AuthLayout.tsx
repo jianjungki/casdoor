@@ -1,11 +1,17 @@
 import * as React from "react";
 import i18next from "i18next";
+import * as Conf from "@/Conf";
 import {AlertCircle, ArrowLeft} from "lucide-react";
-import {PoweredBy} from "@/components/layout/PoweredBy";
+import {PoweredBy, pinVisible} from "@/components/layout/PoweredBy";
 import {Button} from "@/components/ui/button";
 import {LanguageSelect} from "@/components/common/LanguageSelect";
 import {ThemeToggle} from "@/components/common/ThemeToggle";
+import {ThemeShowcaseBar} from "@/components/common/ThemeShowcaseBar";
+import {CloudLoginLink, CloudOwnerLink, showCloudLoginLink, showCloudOwnerLink} from "@/components/common/CloudPromo";
+import {EditionSwitcher} from "@/components/common/EditionPreview";
 import {CustomHtml, CustomStyle} from "@/components/common/CustomHtml";
+import {Loading} from "@/components/common/Loading";
+import {getSafeHtml, isTrustedApplication} from "@/lib/custom-html";
 import {
   getOrganizationCookieChrome,
   useApplicationHelmet,
@@ -13,8 +19,9 @@ import {
   useCustomHead,
 } from "@/hooks/use-application-chrome";
 import {useIsMobile} from "@/hooks/use-mobile";
-import {useIsDark} from "@/hooks/use-theme";
+import {useForcedTheme, useIsDark} from "@/hooks/use-theme";
 import * as Setting from "@/lib/setting";
+import {useShowcaseApplication, useShowcaseBundle} from "@/lib/theme-showcase";
 import {cn} from "@/lib/utils";
 
 const PHONE_QUERY = "(max-width: 639.98px)";
@@ -34,12 +41,15 @@ interface AuthLayoutProps {
   onBack?: () => void;
   /** rendered under the panel, outside it: the "no account? sign up" line */
   footer?: React.ReactNode;
+  /** pinned to the panel's top right corner: the switch to the QR code */
+  corner?: React.ReactNode;
   /**
    * Rendered inside the application editor's preview: the application's theme,
    * title, favicon and custom head belong to the visitor's page, not to the
-   * console the preview is embedded in.
+   * console the preview is embedded in. "theme" is a preview that has a frame
+   * of its own, the Marketplace's theme preview, so the theme is applied there.
    */
-  preview?: boolean;
+  preview?: boolean | "theme";
 }
 
 /** The "we cannot sign you in" panel, port of auth/Util.js renderMessageLarge(). */
@@ -63,7 +73,7 @@ export function AuthDivider({label}: {label?: string}) {
   return (
     <div className="flex items-center gap-3">
       <span className="h-px flex-1 bg-border" />
-      <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+      <span className="text-sm font-medium uppercase tracking-wide text-muted-foreground">
         {label || i18next.t("general:Or")}
       </span>
       <span className="h-px flex-1 bg-border" />
@@ -153,6 +163,17 @@ function getPanelBackground(css: string | undefined | null): string | null {
 }
 
 /**
+ * The spinner an entry page shows while its application loads, already on the
+ * organization's palette: before the application arrives, useApplicationTheme
+ * reads it from the organizationTheme cookie the backend set on this page.
+ */
+export function AuthLoading({application, preview}: {application?: any; preview?: boolean}) {
+  const shown = useShowcaseApplication(application, !preview);
+  useApplicationTheme(shown, !preview);
+  return <Loading className="min-h-screen" />;
+}
+
+/**
  * Centred panel shared by the sign-in, sign-up, password-reset and result pages.
  *
  * The panel is a single column: logo, heading, form, and a line under the card
@@ -160,8 +181,27 @@ function getPanelBackground(css: string | undefined | null): string | null {
  * the class name the antd frontend gave it — `login-panel`, `login-form`,
  * `login-logo-box` — so form CSS written against the old pages still lands.
  */
+/**
+ * The phone background wins on a phone, then the dark one on the dark palette; otherwise one of the
+ * background URLs, picked at random when there are several.
+ */
+function getBackgroundUrl(application: any, isMobile: boolean, isDark: boolean, seed: number): string | undefined {
+  if (isMobile && application?.formBackgroundUrlMobile) {
+    return application.formBackgroundUrlMobile;
+  }
+  if (isDark && application?.formBackgroundUrlDark) {
+    return application.formBackgroundUrlDark;
+  }
+
+  const urls = [application?.formBackgroundUrl, ...(application?.formBackgroundUrls ?? [])].filter((url) => !!url);
+  if (urls.length === 0) {
+    return isMobile ? application?.formBackgroundUrlMobile : application?.formBackgroundUrl;
+  }
+  return urls[Math.floor(seed * urls.length)];
+}
+
 export function AuthLayout({
-  application,
+  application: ownApplication,
   children,
   className,
   wide,
@@ -170,18 +210,29 @@ export function AuthLayout({
   onLanguageChange,
   onBack,
   footer,
+  corner,
   preview,
 }: AuthLayoutProps) {
-  useApplicationTheme(application, !preview);
+  const themePreview = preview === "theme";
+  // on a demo site the Marketplace themes take turns on every entry page
+  const application = useShowcaseApplication(ownApplication, !preview);
+  const showcased = !!useShowcaseBundle(!preview);
+  const themeData = useApplicationTheme(application, !preview || themePreview);
+  // an application that hides the theme switch is painted light, or dark when its theme says so
+  const themeLocked = !Setting.isSigninItemVisible(application, "Theme");
+  useForcedTheme(themeLocked && !preview ? "light" : null);
   // an application can force the dark palette regardless of the visitor's own
   // preference, and the logo has to follow the palette that is actually painted
   const isDark = useIsDark();
+  // picked once per page load, so that the background stays put while the visitor is on the page
+  const backgroundSeed = React.useMemo(() => Math.random(), []);
   const isMobile = useIsMobile();
   const isPhone = useIsPhone();
   useApplicationHelmet(preview ? null : application);
   // headerHtml is the organization/application chrome, pageHtml is the per-page one
-  useCustomHead(preview ? undefined : application?.headerHtml, "header");
-  useCustomHead(preview ? undefined : application?.pageHtml, "page");
+  const trusted = isTrustedApplication(application);
+  useCustomHead(preview ? undefined : application?.headerHtml, "header", trusted);
+  useCustomHead(preview ? undefined : application?.pageHtml, "page", trusted);
 
   // the backend hands us the organization's branding in cookies so the first
   // paint is already branded, before /api/get-application has come back
@@ -200,11 +251,9 @@ export function AuthLayout({
   }
 
   // the customized form styling is meant for the standalone page, an embedded
-  // one keeps the host page's own look, as the antd pages did
-  const embedded = Setting.inIframe();
-  const backgroundUrl = embedded
-    ? undefined
-    : (isMobile ? application?.formBackgroundUrlMobile : application?.formBackgroundUrl);
+  // one keeps the host page's own look, as the antd pages did, unless the host asked for a theme
+  const embedded = Setting.inIframe() && !themePreview && !showcased;
+  const backgroundUrl = embedded ? undefined : getBackgroundUrl(application, isMobile, isDark, backgroundSeed);
   // formOffset: 1 left, 2 center, 3 right, 4 center with the side panel
   const offset = embedded || isMobile ? 2 : (application?.formOffset ?? 2);
   const sidePanel = offset === 4 && application?.formSideHtml;
@@ -214,6 +263,12 @@ export function AuthLayout({
   // a bled panel paints no background of its own — index.css drops the one the
   // application's form CSS asked for along with the rest of its card
   const panelIsLight = isDark && !bleed && !!panelBackground && isLightColor(panelBackground);
+  // the commercial and enterprise editions dress the page up, but only while it
+  // keeps the default theme: any branding of the application's own turns it off
+  const editionLook = Conf.Edition !== "Community" && !embedded && !formCss && !backgroundUrl && !sidePanel &&
+    !showcased && themeData === Conf.getThemeDefault();
+  // the enterprise one puts the panel on a dark backdrop, except on a phone, where the panel is the page
+  const darkBackdrop = editionLook && Conf.Edition === "Enterprise" && !bleed;
 
   // the application's logo and the organization's are different things, so the
   // dark twin painted here is the application's own, never the organization's
@@ -222,12 +277,19 @@ export function AuthLayout({
     application?.logoDark || cookieChrome.logoDark,
     [isDark && !panelIsLight ? "dark" : "light"],
   );
-  const footerHtml = application?.footerHtml || cookieChrome.footerHtml;
+  // the community edition shows the default footer on the entry pages, the application's own needs a license
+  const footerHtml = Conf.AllowCustomFooter ? application?.footerHtml : "";
+  const footerClassName = cn(
+    "shrink-0 text-center text-xs text-muted-foreground",
+    backgroundUrl ? "mx-auto mb-4 w-fit max-w-full rounded-full bg-background/80 px-4 py-1.5 backdrop-blur" : "py-6",
+  );
 
   return (
     <div
       className={cn(
         "login-background relative flex min-h-screen flex-col",
+        editionLook && "login-edition",
+        darkBackdrop && "login-backdrop-dark",
         // the tint is what lifts the card off the page; a panel that has
         // dissolved into the page has nothing to be lifted off
         bleed ? "bg-background" : "bg-muted/40 dark:bg-background",
@@ -238,8 +300,11 @@ export function AuthLayout({
       style={backgroundUrl ? {backgroundImage: `url(${backgroundUrl})`} : undefined}
     >
       {embedded ? null : <CustomStyle css={formCss} />}
+      {/* embedded, the panel has no edge of its own: the corner goes to the frame's, the host page's dialog */}
+      {embedded ? corner : null}
 
-      <div className="flex items-center justify-end gap-1 p-3 sm:p-4">
+      <div className="login-topbar flex items-center justify-end gap-1 p-3 sm:p-4">
+        {preview || embedded ? null : <EditionSwitcher className="mr-auto" />}
         {hideLanguages ? null : (
           <LanguageSelect
             className="rounded-full text-muted-foreground hover:text-foreground"
@@ -247,7 +312,7 @@ export function AuthLayout({
             onLanguageChange={onLanguageChange}
           />
         )}
-        <ThemeToggle className="rounded-full text-muted-foreground hover:text-foreground" />
+        {themeLocked ? null : <ThemeToggle className="rounded-full text-muted-foreground hover:text-foreground" />}
       </div>
 
       <div
@@ -270,7 +335,7 @@ export function AuthLayout({
           {/* one box: an application's own `.login-panel` styles the card itself */}
           <div
             className={cn(
-              "login-panel flex w-full items-center overflow-hidden text-card-foreground",
+              "login-panel relative flex w-full items-center overflow-hidden text-card-foreground",
               panelIsLight && "theme-scope-light",
               bleed ? "login-panel-bleed bg-transparent" : "rounded-xl border bg-card shadow-sm",
               // the padding sits on the element an application restyles, so its own
@@ -278,8 +343,9 @@ export function AuthLayout({
               sidePanel ? null : bleed ? "px-1 pt-4" : "px-6 pt-6 sm:px-8 sm:pt-8",
             )}
           >
+            {embedded ? null : corner}
             {sidePanel ? (
-              <CustomHtml html={application.formSideHtml} className="side-image hidden w-[420px] shrink-0 self-stretch lg:block" />
+              <CustomHtml html={application.formSideHtml} trusted={trusted} className="side-image hidden w-[420px] shrink-0 self-stretch lg:block" />
             ) : null}
             <div
               className={cn(
@@ -291,11 +357,11 @@ export function AuthLayout({
               {hideLogo ? null : (
                 <div className="login-logo-box mb-6 flex justify-center">
                   {application?.homepageUrl ? (
-                    <a href={application.homepageUrl} target="_blank" rel="noreferrer">
-                      <img src={logo} alt={application?.displayName ?? "Casdoor"} className="h-10 max-w-full object-contain" />
+                    <a href={application.homepageUrl} target="_blank" rel="noreferrer" className="flex w-full max-w-[185px] justify-center">
+                      <img src={logo} alt={application?.displayName ?? "Casdoor"} className="h-auto max-h-32 w-auto max-w-[185px] object-contain" />
                     </a>
                   ) : (
-                    <img src={logo} alt={application?.displayName ?? "Casdoor"} className="h-10 max-w-full object-contain" />
+                    <img src={logo} alt={application?.displayName ?? "Casdoor"} className="h-auto max-h-32 w-auto max-w-[185px] object-contain" />
                   )}
                 </div>
               )}
@@ -318,22 +384,35 @@ export function AuthLayout({
           </div>
 
           {footer ? <div className="mt-6 px-4 text-center text-sm text-muted-foreground">{footer}</div> : null}
+          {!preview && showCloudOwnerLink(application) ? (
+            <div className="mt-6 flex justify-center px-4">
+              <CloudOwnerLink />
+            </div>
+          ) : null}
+          {!preview && showCloudLoginLink() ? (
+            <div className="mt-6 flex justify-center px-4">
+              <CloudLoginLink />
+            </div>
+          ) : null}
         </div>
       </div>
 
       {/* below the centred card and at the bottom of the viewport, as antd's
-          Layout.Footer is a sibling of the Content it follows */}
+          Layout.Footer is a sibling of the Content it follows; over a background
+          image it brings its own surface, as that footer did */}
       {footerHtml ? (
         <footer
           id="footer"
-          className="shrink-0 py-6 text-center text-xs text-muted-foreground"
-          dangerouslySetInnerHTML={{__html: footerHtml}}
+          className={footerClassName}
+          dangerouslySetInnerHTML={{__html: getSafeHtml(footerHtml, trusted)}}
         />
       ) : (
-        <footer id="footer" className="shrink-0 py-6 text-center text-xs text-muted-foreground">
-          <PoweredBy />
+        <footer id="footer" ref={pinVisible("block")} className={footerClassName}>
+          <PoweredBy dark={darkBackdrop} />
         </footer>
       )}
+
+      {preview ? null : <ThemeShowcaseBar />}
     </div>
   );
 }

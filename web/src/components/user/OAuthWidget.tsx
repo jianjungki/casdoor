@@ -4,22 +4,20 @@ import {Button} from "@/components/ui/button";
 import {WeChatQrDialog, needsWeChatQrDialog} from "@/components/auth/WeChatQrDialog";
 import * as AuthBackend from "@/backend/AuthBackend";
 import * as Provider from "@/auth/Provider";
-import {authViaMetaMask} from "@/auth/Web3Auth";
 import * as Setting from "@/lib/setting";
+import {hasPluginScript, runPluginSignIn} from "@/ee/lib/plugin-signin";
 
 const BLANK_AVATAR =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAB4AAAAeCAQAAACROWYpAAAAHElEQVR42mNkoAAwjmoe1TyqeVTzqOZRzcNZMwB18wAfEFQkPQAAAABJRU5ErkJggg==";
 
 function getUserProperty(user: any, providerType: string, propertyName: string) {
-  if (user.properties === null || user.properties === undefined) {
-    return "";
-  }
-  return user.properties[`oauth_${providerType}_${propertyName}`];
+  return user.properties?.[`oauth_${providerType}_${propertyName}`] || undefined;
 }
 
 function getProviderLink(user: any, provider: any) {
   if (provider.type === "GitHub") {
-    return `https://github.com/${getUserProperty(user, provider.type, "username")}`;
+    const username = getUserProperty(user, provider.type, "username");
+    return username === undefined ? "" : `https://github.com/${username}`;
   } else if (provider.type === "Google") {
     return "https://mail.google.com";
   }
@@ -65,7 +63,7 @@ function OAuthRow({user, application, providerItem, account, onUnlinked}: Widget
   const [wechatOpen, setWechatOpen] = React.useState(false);
 
   let linkedValue: string;
-  if (provider.type === "Custom Flexible") {
+  if (provider.type === "Custom Flexible" || provider.type === "Plugin") {
     const link = (user.thirdPartyLinks || []).find((item: any) => item.providerName === provider.name);
     linkedValue = link ? link.providerId : "";
   } else {
@@ -79,32 +77,28 @@ function OAuthRow({user, application, providerItem, account, onUnlinked}: Widget
   const email = getUserProperty(user, provider.type, "email");
   const avatarUrl = getUserProperty(user, provider.type, "avatarUrl") || BLANK_AVATAR;
 
-  let name = username === undefined ? displayName : `${displayName} (${username})`;
-  if (name === undefined) {
-    name = id !== undefined ? id : (email !== undefined ? email : linkedValue);
+  let name: string;
+  if (displayName !== undefined && username !== undefined && displayName !== username) {
+    name = `${displayName} (${username})`;
+  } else {
+    name = displayName ?? username ?? id ?? email ?? linkedValue;
   }
 
-  const isSelf = user.id === account?.id;
+  const isSelf = Setting.isSelfUser(account, user);
 
   const link = () => {
-    if (provider.category === "Web3") {
-      if (provider.type === "MetaMask") {
-        authViaMetaMask(application, provider, "link");
-      }
-      return;
-    }
     if (needsWeChatQrDialog(provider)) {
       setWechatOpen(true);
+      return;
+    }
+    if (hasPluginScript(provider)) {
+      runPluginSignIn(application, provider, "link");
       return;
     }
     Setting.goToLink(Provider.getAuthUrl(application, provider, "link"));
   };
 
   const unlink = () => {
-    if (provider.type === "MetaMask" || provider.type === "Web3Onboard") {
-      // the signed token is kept per address in localStorage, see web/src/auth/Web3Auth.js
-      localStorage.removeItem(`Web3AuthToken_${linkedValue}`);
-    }
     AuthBackend.unlink({providerType: provider.type, providerName: provider.name || "", user}).then((res: any) => {
       if (res.status === "ok") {
         Setting.showMessage("success", "Unlinked successfully");
@@ -136,8 +130,7 @@ function OAuthRow({user, application, providerItem, account, onUnlinked}: Widget
         <>
           <Button
             size="sm"
-            // Web3Onboard needs the @web3-onboard wallet modules, which are not ported yet
-            disabled={!isSelf || provider.type === "Web3Onboard"}
+            disabled={!isSelf}
             onClick={link}
           >
             {i18next.t("user:Link")}
@@ -180,7 +173,7 @@ export function ThirdPartyLogins({user, application, account, onUnlinked, filter
   return (
     <div className="divide-y divide-border/60">
       {items.map((providerItem: any) =>
-        providerItem.provider.category === "OAuth" || providerItem.provider.category === "Web3" ? (
+        providerItem.provider.category === "OAuth" ? (
           <OAuthRow
             key={providerItem.name}
             user={user}

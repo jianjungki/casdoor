@@ -51,11 +51,18 @@ export default function MfaSetupPage() {
 
   // Coming from a "RequiredMfa" sign-in the password was just entered, so skip step 1.
   const cameFromLogin = (location.state as any)?.from !== undefined;
-  const [current, setCurrent] = React.useState(cameFromLogin ? 1 : 0);
+  // Users who only sign in through a third-party provider have no password to confirm.
+  const hasPassword = !!account && (account.password !== "" || !!account.ldap);
+  const skipPasswordStep = cameFromLogin || !hasPassword;
+  const [current, setCurrent] = React.useState(skipPasswordStep ? 1 : 0);
   // A "RequiredMfa" sign-in lands here without a "mfaType", so fall back to the
   // required factor: plain SMS would ask for a phone code the organization never asked for.
   const [mfaType, setMfaType] = React.useState(
-    () => searchParams.get("mfaType") ?? getRequiredMfaType(account) ?? SmsMfaType,
+    () =>
+      searchParams.get("mfaType") ??
+      getRequiredMfaType(account) ??
+      Setting.getAllowedMfaTypes(account, account?.organization)[0] ??
+      SmsMfaType,
   );
   const [application, setApplication] = React.useState<any>(undefined);
   const [applicationError, setApplicationError] = React.useState<string | null>(null);
@@ -101,7 +108,7 @@ export default function MfaSetupPage() {
         if (res.status === "ok") {
           setMfaProps(res.data);
         } else {
-          Setting.showMessage("error", i18next.t("mfa:Failed to initiate MFA"));
+          Setting.showMessage("error", `${i18next.t("mfa:Failed to initiate MFA")}: ${res.msg}`);
         }
       })
       .finally(() => setInitiating(false));
@@ -128,6 +135,8 @@ export default function MfaSetupPage() {
   if (application === undefined) {
     return <Loading />;
   }
+
+  const allowedMfaTypes = Setting.getAllowedMfaTypes(account, account.organization);
 
   const switchMfaType = (next: string) => {
     setMfaType(next);
@@ -176,7 +185,9 @@ export default function MfaSetupPage() {
           />
           {!cameFromLogin ? (
             <div className="flex flex-wrap justify-center gap-1">
-              {MFA_TYPE_LABELS.filter((item) => item.type !== mfaType).map((item) => (
+              {MFA_TYPE_LABELS.filter(
+                (item) => item.type !== mfaType && (allowedMfaTypes.length === 0 || allowedMfaTypes.includes(item.type)),
+              ).map((item) => (
                 <Button key={item.type} variant="link" size="sm" onClick={() => switchMfaType(item.type)}>
                   {i18next.t(item.labelKey)}
                 </Button>
@@ -196,14 +207,17 @@ export default function MfaSetupPage() {
           countryCode={verified.countryCode}
           onSuccess={() => {
             Setting.showMessage("success", i18next.t("general:Enabled successfully"));
-            reload();
             // A "RequiredMfa" sign-in parks the URL it wanted to reach here.
             const mfaRedirectUrl = localStorage.getItem("mfaRedirectUrl");
             if (mfaRedirectUrl) {
+              // The full page load fetches the account again. Reloading it here would
+              // remount this wizard, which then falls back to SMS as nothing is required anymore.
               localStorage.removeItem("mfaRedirectUrl");
+              sessionStorage.setItem("mfaResumeSignin", mfaRedirectUrl);
               Setting.goToLink(mfaRedirectUrl);
             } else {
-              navigate("/account");
+              // Leave only once the account is fresh, the stale one still asks for this factor.
+              reload().then(() => navigate("/account"));
             }
           }}
           onFail={(res) => Setting.showMessage("error", `${i18next.t("general:Failed to enable")}: ${res.msg}`)}
@@ -229,9 +243,9 @@ export default function MfaSetupPage() {
 
       <Steps
         className="mx-auto max-w-[520px]"
-        current={current}
+        current={hasPassword ? current : current - 1}
         items={[
-          {title: i18next.t("mfa:Verify Password"), icon: <User className="h-4 w-4" />},
+          ...(hasPassword ? [{title: i18next.t("mfa:Verify Password"), icon: <User className="h-4 w-4" />}] : []),
           {title: i18next.t("mfa:Verify Code"), icon: <KeyRound className="h-4 w-4" />},
           {title: i18next.t("general:Enable"), icon: <Check className="h-4 w-4" />},
         ]}

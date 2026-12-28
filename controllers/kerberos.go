@@ -91,6 +91,11 @@ func (c *ApiController) KerberosLogin() {
 
 	application.OrganizationObj = organization
 
+	c.addAuthMethods("wia")
+	if checkMfaEnable(c, user, organization, "") {
+		return
+	}
+
 	authForm := &form.AuthForm{
 		Type:         "code",
 		Application:  applicationName,

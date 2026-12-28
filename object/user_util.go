@@ -15,6 +15,7 @@
 package object
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -43,6 +44,28 @@ func GetUserByField(organizationName string, field string, value string) (*User,
 
 	user := User{Owner: organizationName}
 	existed, err := ormer.Engine.Where(fmt.Sprintf("%s=?", strings.ToLower(field)), value).Get(&user)
+	if err != nil {
+		return nil, err
+	}
+
+	if existed {
+		return &user, nil
+	} else {
+		return nil, nil
+	}
+}
+
+func GetUserByFieldIgnoreCase(organizationName string, field string, value string) (*User, error) {
+	if field == "" || value == "" {
+		return nil, nil
+	}
+
+	if !util.FilterSQLIdentifier(field) {
+		return nil, nil
+	}
+
+	user := User{Owner: organizationName}
+	existed, err := ormer.Engine.Where(fmt.Sprintf("lower(%s)=?", strings.ToLower(field)), strings.ToLower(value)).Get(&user)
 	if err != nil {
 		return nil, err
 	}
@@ -88,6 +111,13 @@ func HasUserByPhoneAndCountryCode(organizationName string, phone string, country
 	return user != nil
 }
 
+func GetUserByName(organization string, name string) (*User, error) {
+	if conf.GetConfigBool("isUsernameLowered") {
+		name = strings.ToLower(name)
+	}
+	return GetUserByField(organization, "name", strings.TrimSpace(name))
+}
+
 func GetUserByFields(organization string, field string) (*User, error) {
 	isUsernameLowered := conf.GetConfigBool("isUsernameLowered")
 	if isUsernameLowered {
@@ -129,6 +159,11 @@ func GetUserByFields(organization string, field string) (*User, error) {
 		if user != nil || err != nil {
 			return user, err
 		}
+
+		user, err = getUserByNationalPhone(organization, field)
+		if user != nil || err != nil {
+			return user, err
+		}
 	}
 
 	// check user ID
@@ -146,14 +181,49 @@ func GetUserByFields(organization string, field string) (*User, error) {
 	return nil, nil
 }
 
+// getUserByNationalPhone matches a phone number typed in the national format (e.g. "0796488996")
+// against the normalized number stored at signup, trying each country code of the organization.
+func getUserByNationalPhone(organization string, phone string) (*User, error) {
+	if phone == "" || strings.ContainsAny(phone, "@+") {
+		return nil, nil
+	}
+
+	org, err := getOrganization("admin", organization)
+	if err != nil || org == nil {
+		return nil, err
+	}
+
+	for _, countryCode := range org.CountryCodes {
+		if countryCode == "" || countryCode == "All" {
+			continue
+		}
+
+		normalizedPhone, normalizedCountryCode, ok := util.GetNormalizedPhone(phone, countryCode)
+		if !ok || normalizedPhone == phone {
+			continue
+		}
+
+		user, err := GetUserByPhoneAndCountryCode(organization, normalizedPhone, normalizedCountryCode)
+		if user != nil || err != nil {
+			return user, err
+		}
+	}
+
+	return nil, nil
+}
+
 // GetUserByFieldsForSharedApp looks up a user for a shared application login.
 // If the application is shared and the user is not found in the given organization,
 // it searches all organizations that have this app as their default application.
+// For a non-shared application, it searches the external users and groups of the application.
 // Returns the User directly to avoid a redundant lookup in the caller.
 func GetUserByFieldsForSharedApp(application *Application, organization string, field string) (*User, error) {
 	user, err := GetUserByFields(organization, field)
-	if err != nil || user != nil || application == nil || !application.IsShared {
+	if err != nil || user != nil || application == nil {
 		return user, err
+	}
+	if !application.IsShared {
+		return getExternalUserByFields(application, field)
 	}
 
 	var orgs []*Organization
@@ -178,7 +248,50 @@ func GetUserByFieldsForSharedApp(application *Application, organization string, 
 	return nil, nil
 }
 
+// getExternalUserByFields looks up a user of another organization that the application lets sign in.
+// "organization/username" names the organization, otherwise the organizations of the external users
+// and groups are searched, and a name matching users in more than one of them finds no user.
+func getExternalUserByFields(application *Application, field string) (*User, error) {
+	organizations := []string{}
+	if strings.Contains(field, "/") {
+		var organization string
+		organization, field = util.GetOwnerAndNameFromIdNoCheck(field)
+		organizations = append(organizations, organization)
+	} else {
+		for _, id := range append(application.ExternalUsers, application.ExternalGroups...) {
+			organization, _ := util.GetOwnerAndNameFromIdNoCheck(id)
+			if !util.InSlice(organizations, organization) {
+				organizations = append(organizations, organization)
+			}
+		}
+	}
+
+	var result *User
+	for _, organization := range organizations {
+		if organization == "" || organization == application.Organization {
+			continue
+		}
+
+		user, err := GetUserByFields(organization, field)
+		if err != nil {
+			return nil, err
+		}
+		if user == nil || !application.IsExternalUser(user) {
+			continue
+		}
+		if result != nil {
+			return nil, nil
+		}
+		result = user
+	}
+	return result, nil
+}
+
 func SetUserField(user *User, field string, value string) (bool, error) {
+	if !util.FilterSQLIdentifier(field) {
+		return false, fmt.Errorf("invalid user field: %s", field)
+	}
+
 	bean := make(map[string]interface{})
 	if field == "password" {
 		organization, err := GetOrganizationByUser(user)
@@ -318,7 +431,31 @@ func SetUserOAuthProperties(organization *Organization, user *User, providerType
 		setUserProperty(user, propertyName, userInfo.Email)
 		if user.Email == "" {
 			user.Email = userInfo.Email
+			user.EmailVerified = userInfo.EmailVerified
 		}
+	}
+	if userInfo.Phone != "" && user.Phone == "" {
+		countryCode := userInfo.CountryCode
+		if countryCode == "" {
+			countryCode = user.CountryCode
+		}
+		if countryCode != "" {
+			existingUser, err := GetUserByPhoneAndCountryCode(user.Owner, userInfo.Phone, countryCode)
+			if err != nil {
+				return false, err
+			}
+			if existingUser == nil || existingUser.GetId() == user.GetId() {
+				user.Phone = userInfo.Phone
+				user.PhoneVerified = userInfo.PhoneVerified
+				user.CountryCode = countryCode
+			}
+		}
+	}
+	if userInfo.Gender != "" && user.Gender == "" {
+		user.Gender = userInfo.Gender
+	}
+	if userInfo.Address != "" && strings.TrimSpace(strings.Join(user.Address, "")) == "" {
+		user.Address = []string{userInfo.Address}
 	}
 
 	if userInfo.UnionId != "" {
@@ -540,10 +677,56 @@ func userVisible(isAdmin bool, item *AccountItem) bool {
 	return true
 }
 
+// adminOnlyAccountItems grant access or lift a restriction, an organization whose account items
+// leave one of them out must not hand it to its users
+var adminOnlyAccountItems = []string{"User type", "Tag", "Properties", "Groups", "Need update password", "IP whitelist"}
+
+func GetAccountItemForUpdate(name string, organization *Organization) *AccountItem {
+	item := GetAccountItemByName(name, organization)
+	if item == nil && util.InSlice(adminOnlyAccountItems, name) {
+		return &AccountItem{Name: name, ViewRule: "Admin", ModifyRule: "Admin"}
+	}
+	return item
+}
+
+func restoreAdminOnlyUserFields(oldUser, newUser *User) {
+	newUser.MfaPhoneEnabled = oldUser.MfaPhoneEnabled
+	newUser.MfaEmailEnabled = oldUser.MfaEmailEnabled
+	newUser.MfaItems = oldUser.MfaItems
+	newUser.MfaRememberDeadline = oldUser.MfaRememberDeadline
+	newUser.SigninWrongTimes = oldUser.SigninWrongTimes
+	newUser.LastSigninWrongTime = oldUser.LastSigninWrongTime
+	newUser.LastChangePasswordTime = oldUser.LastChangePasswordTime
+	newUser.RegisterType = oldUser.RegisterType
+	newUser.RegisterSource = oldUser.RegisterSource
+	newUser.WebauthnCredentials = getKeptWebauthnCredentials(oldUser.WebauthnCredentials, newUser.WebauthnCredentials)
+}
+
+func getKeptWebauthnCredentials(oldCredentials, newCredentials []webauthn.Credential) []webauthn.Credential {
+	if newCredentials == nil {
+		return oldCredentials
+	}
+
+	res := []webauthn.Credential{}
+	for _, oldCredential := range oldCredentials {
+		for _, newCredential := range newCredentials {
+			if bytes.Equal(oldCredential.ID, newCredential.ID) {
+				res = append(res, oldCredential)
+				break
+			}
+		}
+	}
+	return res
+}
+
 func CheckPermissionForUpdateUser(oldUser, newUser *User, isAdmin bool, allowDisplayNameEmpty bool, lang string) (bool, string) {
 	organization, err := GetOrganizationByUser(oldUser)
 	if err != nil {
 		return false, err.Error()
+	}
+
+	if !isAdmin {
+		restoreAdminOnlyUserFields(oldUser, newUser)
 	}
 
 	var itemsChanged []*AccountItem
@@ -593,7 +776,7 @@ func CheckPermissionForUpdateUser(oldUser, newUser *User, isAdmin bool, allowDis
 		}
 	}
 	if oldUser.Type != newUser.Type {
-		item := GetAccountItemByName("User type", organization)
+		item := GetAccountItemForUpdate("User type", organization)
 		if !userVisible(isAdmin, item) {
 			newUser.Type = oldUser.Type
 		} else {
@@ -630,6 +813,13 @@ func CheckPermissionForUpdateUser(oldUser, newUser *User, isAdmin bool, allowDis
 		if !userVisible(isAdmin, item) {
 			newUser.CountryCode = oldUser.CountryCode
 		} else {
+			// the country code is picked in the phone field, so a user who may change the phone may change it too
+			phoneItem := GetAccountItemByName("Phone", organization)
+			if item != nil && item.ModifyRule == "Admin" && phoneItem != nil && phoneItem.ModifyRule == "Self" && userVisible(isAdmin, phoneItem) {
+				countryCodeItem := *item
+				countryCodeItem.ModifyRule = "Self"
+				item = &countryCodeItem
+			}
 			itemsChanged = append(itemsChanged, item)
 		}
 	}
@@ -682,7 +872,7 @@ func CheckPermissionForUpdateUser(oldUser, newUser *User, isAdmin bool, allowDis
 		}
 	}
 	if oldUser.Tag != newUser.Tag {
-		item := GetAccountItemByName("Tag", organization)
+		item := GetAccountItemForUpdate("Tag", organization)
 		if !userVisible(isAdmin, item) {
 			newUser.Tag = oldUser.Tag
 		} else {
@@ -836,7 +1026,7 @@ func CheckPermissionForUpdateUser(oldUser, newUser *User, isAdmin bool, allowDis
 	}
 	newUserPropertiesJson, _ := json.Marshal(newUser.Properties)
 	if string(oldUserPropertiesJson) != string(newUserPropertiesJson) {
-		item := GetAccountItemByName("Properties", organization)
+		item := GetAccountItemForUpdate("Properties", organization)
 		if !userVisible(isAdmin, item) {
 			newUser.Properties = oldUser.Properties
 		} else {
@@ -863,7 +1053,7 @@ func CheckPermissionForUpdateUser(oldUser, newUser *User, isAdmin bool, allowDis
 	}
 	newUserGroupsJson, _ := json.Marshal(newUser.Groups)
 	if string(oldUserGroupsJson) != string(newUserGroupsJson) {
-		item := GetAccountItemByName("Groups", organization)
+		item := GetAccountItemForUpdate("Groups", organization)
 		if !userVisible(isAdmin, item) {
 			newUser.Groups = oldUser.Groups
 		} else {
@@ -924,7 +1114,7 @@ func CheckPermissionForUpdateUser(oldUser, newUser *User, isAdmin bool, allowDis
 		}
 	}
 	if oldUser.NeedUpdatePassword != newUser.NeedUpdatePassword {
-		item := GetAccountItemByName("Need update password", organization)
+		item := GetAccountItemForUpdate("Need update password", organization)
 		if !userVisible(isAdmin, item) {
 			newUser.NeedUpdatePassword = oldUser.NeedUpdatePassword
 		} else {
@@ -932,7 +1122,7 @@ func CheckPermissionForUpdateUser(oldUser, newUser *User, isAdmin bool, allowDis
 		}
 	}
 	if oldUser.IpWhitelist != newUser.IpWhitelist {
-		item := GetAccountItemByName("IP whitelist", organization)
+		item := GetAccountItemForUpdate("IP whitelist", organization)
 		if !userVisible(isAdmin, item) {
 			newUser.IpWhitelist = oldUser.IpWhitelist
 		} else {
@@ -1024,22 +1214,41 @@ func IsAppUser(userId string) bool {
 	return false
 }
 
-// GetAppUser returns the virtual user an application credential ("app/<name>" or
-// "app-dcr/<name>") acts as: an admin of the application's organization, hence a
-// global admin only when the application belongs to the built-in organization. It
-// returns nil when userId is not an app user or the application doesn't exist.
+// GetAppUser returns the virtual user an application credential ("app/<name>") acts as:
+// an admin of the application's organization, hence a global admin only when the
+// application belongs to the built-in organization. It returns nil when userId is not
+// such an app user or the application doesn't exist. A dynamically registered client
+// ("app-dcr/<name>") is created by anyone, so it never acts as an admin.
 func GetAppUser(userId string) (*User, error) {
-	if !IsAppUser(userId) {
+	if !strings.HasPrefix(userId, "app/") {
 		return nil, nil
 	}
 
 	_, name := util.GetOwnerAndNameFromIdNoCheck(userId)
-	application, err := getApplication("admin", name)
-	if err != nil || application == nil {
+	application, err := getAppUserApplication(name)
+	if err != nil || application == nil || application.IsDynamicClient() {
 		return nil, err
 	}
 
 	return &User{Owner: application.Organization, Name: userId, IsAdmin: true}, nil
+}
+
+func getAppUserApplication(name string) (*Application, error) {
+	if realName, _ := util.GetSharedOrgFromApp(name); realName != name {
+		return nil, nil
+	}
+	return getApplication("admin", name)
+}
+
+func (application *Application) IsDynamicClient() bool {
+	return util.InSlice(application.Tags, "dcr") || util.InSlice(application.Tags, cimdTag)
+}
+
+func GetAppUserId(application *Application) string {
+	if application.IsDynamicClient() {
+		return fmt.Sprintf("app-dcr/%s", application.Name)
+	}
+	return fmt.Sprintf("app/%s", application.Name)
 }
 
 // GetUserOrAppUser returns the real user for userId, or the virtual user of an
@@ -1102,6 +1311,8 @@ func StringArrayToStruct[T any](stringArray [][]string) ([]*T, error) {
 	var err error
 
 	for idx, m := range excelMap {
+		// the row in the sheet: the first one holds the column names
+		row := idx + 2
 		instance := new(T)
 		reflectedInstance := reflect.ValueOf(instance).Elem()
 
@@ -1129,7 +1340,7 @@ func StringArrayToStruct[T any](stringArray [][]string) ([]*T, error) {
 			case reflect.Int:
 				intVal, err := strconv.Atoi(v)
 				if err != nil {
-					return nil, fmt.Errorf("line %d - column %s: %s", idx+1, fName, err.Error())
+					return nil, fmt.Errorf("line %d, column %s: %q is not a whole number", row, k, v)
 				}
 				fv.SetInt(int64(intVal))
 				continue
@@ -1137,6 +1348,11 @@ func StringArrayToStruct[T any](stringArray [][]string) ([]*T, error) {
 
 			switch fv.Type() {
 			case reflect.TypeOf([]string{}):
+				// a list typed into a cell as text, such as "org/admins, org/staff", not as JSON
+				if !strings.HasPrefix(strings.TrimSpace(v), "[") {
+					fv.Set(reflect.ValueOf(splitCellList(v)))
+					continue
+				}
 				err = setReflectAttr[[]string](&fv, v)
 			case reflect.TypeOf([]*string{}):
 				err = setReflectAttr[[]*string](&fv, v)
@@ -1159,7 +1375,7 @@ func StringArrayToStruct[T any](stringArray [][]string) ([]*T, error) {
 			}
 
 			if err != nil {
-				return nil, fmt.Errorf("line %d: %s", idx, err.Error())
+				return nil, fmt.Errorf("line %d, column %s: %q is not valid JSON (%s), write it like %s or leave the cell empty", row, k, truncateCell(v), err.Error(), getCellJsonExample(fv.Type()))
 			}
 		}
 		instances = append(instances, instance)
@@ -1187,6 +1403,7 @@ func replaceAttributeValue(user *User, value string) []string {
 
 	valueList = replaceAttributeValues("$user.owner", user.Owner, valueList)
 	valueList = replaceAttributeValues("$user.name", user.Name, valueList)
+	valueList = replaceAttributeValues("$user.displayName", user.DisplayName, valueList)
 	valueList = replaceAttributeValues("$user.email", user.Email, valueList)
 	valueList = replaceAttributeValues("$user.id", user.Id, valueList)
 	valueList = replaceAttributeValues("$user.phone", user.Phone, valueList)
@@ -1238,4 +1455,32 @@ func TriggerWebhookForUser(action string, user *User) {
 	util.SafeGoroutine(func() {
 		AddRecord(record)
 	})
+}
+
+// splitCellList is the list typed into a cell, its items separated by commas, semicolons or new lines
+func splitCellList(cell string) []string {
+	items := []string{}
+	for _, item := range strings.FieldsFunc(cell, func(r rune) bool { return r == ',' || r == ';' || r == '\n' || r == '\r' }) {
+		if item = strings.TrimSpace(item); item != "" {
+			items = append(items, item)
+		}
+	}
+	return items
+}
+
+func truncateCell(cell string) string {
+	if len([]rune(cell)) > 50 {
+		return string([]rune(cell)[:50]) + "..."
+	}
+	return cell
+}
+
+func getCellJsonExample(t reflect.Type) string {
+	if t.Kind() == reflect.Map {
+		return `{"key": "value"}`
+	}
+	if t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.String {
+		return `["a", "b"]`
+	}
+	return `[{...}]`
 }

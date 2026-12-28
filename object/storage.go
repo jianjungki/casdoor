@@ -129,9 +129,13 @@ func GetUploadFileUrl(provider *Provider, fullFilePath string, hasTimestamp bool
 
 func getStorageProvider(provider *Provider, lang string) (oss.StorageInterface, error) {
 	endpoint := getProviderEndpoint(provider)
+	if err := checkTenantProviderHost(provider, endpoint); err != nil {
+		return nil, err
+	}
+
 	certificate := ""
 	if provider.Category == "Storage" && provider.Type == "Casdoor" {
-		cert, err := GetCert(util.GetId(provider.Owner, provider.Cert))
+		cert, err := GetCertEx(util.GetId(provider.Owner, provider.Cert))
 		if err != nil {
 			return nil, err
 		}
@@ -167,8 +171,13 @@ func uploadFile(provider *Provider, fullFilePath string, fileBuffer *bytes.Buffe
 
 	fileUrl, objectKey := GetUploadFileUrl(provider, fullFilePath, true)
 	objectKeyRefined := refineObjectKey(provider, objectKey)
+	if provider.Type == "Casdoor" {
+		// the Casdoor SDK puts the path into the query string as it is
+		objectKeyRefined = url.QueryEscape(objectKeyRefined)
+	}
 
-	object, err := storageProvider.Put(objectKeyRefined, fileBuffer)
+	// a new reader for every attempt of UploadFileSafe, a drained buffer would upload an empty file on a retry
+	object, err := storageProvider.Put(objectKeyRefined, bytes.NewReader(fileBuffer.Bytes()))
 	if err != nil {
 		return "", "", err
 	}

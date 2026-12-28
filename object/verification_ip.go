@@ -15,6 +15,7 @@
 package object
 
 import (
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"strconv"
@@ -32,7 +33,7 @@ const (
 )
 
 var (
-	verifyCodeIpErrorMap     = map[string]*verifyCodeErrorInfo{}
+	verifyCodeIpErrorMap     = newSharedMap[*verifyCodeErrorInfo]("verify_code_ip_error")
 	verifyCodeIpErrorMapLock sync.Mutex
 )
 
@@ -50,21 +51,21 @@ func checkVerifyCodeIpErrorTimes(remoteAddr, dest, lang string) error {
 	verifyCodeIpErrorMapLock.Lock()
 	defer verifyCodeIpErrorMapLock.Unlock()
 
-	errorInfo, ok := verifyCodeIpErrorMap[key]
+	errorInfo, ok := verifyCodeIpErrorMap.Load(key)
 	if !ok || errorInfo == nil {
 		return nil
 	}
 
-	if errorInfo.wrongTimes < defaultVerifyCodeIpLimit {
+	if errorInfo.WrongTimes < defaultVerifyCodeIpLimit {
 		return nil
 	}
 
-	minutesLeft := int64(defaultVerifyCodeIpFrozenMinute) - int64(time.Now().UTC().Sub(errorInfo.lastWrongTime).Minutes())
+	minutesLeft := int64(defaultVerifyCodeIpFrozenMinute) - int64(time.Now().UTC().Sub(errorInfo.LastWrongTime).Minutes())
 	if minutesLeft > 0 {
 		return fmt.Errorf(i18n.Translate(lang, "check:You have entered the wrong password or code too many times, please wait for %d minutes and try again"), minutesLeft)
 	}
 
-	delete(verifyCodeIpErrorMap, key)
+	verifyCodeIpErrorMap.Delete(key)
 	return nil
 }
 
@@ -79,21 +80,21 @@ func recordVerifyCodeIpErrorInfo(remoteAddr, dest, lang string) error {
 	verifyCodeIpErrorMapLock.Lock()
 	defer verifyCodeIpErrorMapLock.Unlock()
 
-	errorInfo, ok := verifyCodeIpErrorMap[key]
+	errorInfo, ok := verifyCodeIpErrorMap.Load(key)
 	if !ok || errorInfo == nil {
 		errorInfo = &verifyCodeErrorInfo{}
-		verifyCodeIpErrorMap[key] = errorInfo
 	}
 
-	if errorInfo.wrongTimes < defaultVerifyCodeIpLimit {
-		errorInfo.wrongTimes++
+	if errorInfo.WrongTimes < defaultVerifyCodeIpLimit {
+		errorInfo.WrongTimes++
 	}
 
-	if errorInfo.wrongTimes >= defaultVerifyCodeIpLimit {
-		errorInfo.lastWrongTime = time.Now().UTC()
+	if errorInfo.WrongTimes >= defaultVerifyCodeIpLimit {
+		errorInfo.LastWrongTime = time.Now().UTC()
 	}
+	verifyCodeIpErrorMap.Store(key, errorInfo, verifyCodeErrorLifetime)
 
-	leftChances := defaultVerifyCodeIpLimit - errorInfo.wrongTimes
+	leftChances := defaultVerifyCodeIpLimit - errorInfo.WrongTimes
 	if leftChances >= 0 {
 		return fmt.Errorf(i18n.Translate(lang, "check:password or code is incorrect, you have %s remaining chances"), strconv.Itoa(leftChances))
 	}
@@ -111,42 +112,58 @@ func resetVerifyCodeIpErrorTimes(remoteAddr, dest string) {
 	verifyCodeIpErrorMapLock.Lock()
 	defer verifyCodeIpErrorMapLock.Unlock()
 
-	delete(verifyCodeIpErrorMap, key)
+	verifyCodeIpErrorMap.Delete(key)
 }
 
 // CheckVerifyCodeWithLimitAndIp enforces both per-user and per-IP attempt limits for verification codes.
 // It is intended for security-sensitive flows like password reset.
-func CheckVerifyCodeWithLimitAndIp(user *User, remoteAddr, dest, code, lang string) error {
+// owner is the organization the code is checked for, the one of the user when there is a user
+func CheckVerifyCodeWithLimitAndIp(owner string, user *User, remoteAddr, dest, code, lang string) error {
+	_, err := CheckVerifyCodeOrMasterCodeWithLimitAndIp(owner, user, "", remoteAddr, dest, code, lang)
+	return err
+}
+
+func CheckVerifyCodeOrMasterCodeWithLimitAndIp(owner string, user *User, masterCode, remoteAddr, dest, code, lang string) (bool, error) {
 	if err := checkVerifyCodeIpErrorTimes(remoteAddr, dest, lang); err != nil {
-		return err
+		return false, err
 	}
 
 	if user != nil {
 		if err := checkVerifyCodeErrorTimes(user, dest, lang); err != nil {
-			return err
+			return false, err
 		}
 	}
 
-	result, err := CheckVerificationCode(dest, code, lang)
+	if masterCode != "" && subtle.ConstantTimeCompare([]byte(code), []byte(masterCode)) == 1 {
+		resetVerifyCodeLimit(user, remoteAddr, dest)
+		return true, nil
+	}
+
+	result, err := CheckVerificationCode(owner, user, dest, code, lang)
 	if err != nil {
-		return err
+		return false, err
 	}
 
-	switch result.Code {
-	case VerificationSuccess:
-		resetVerifyCodeIpErrorTimes(remoteAddr, dest)
-		if user != nil {
-			resetVerifyCodeErrorTimes(user, dest)
-		}
-		return nil
-	case wrongCodeError:
+	isMasterCodeMiss := masterCode != "" && result.Code != VerificationSuccess
+	switch {
+	case result.Code == VerificationSuccess:
+		resetVerifyCodeLimit(user, remoteAddr, dest)
+		return false, nil
+	case result.Code == wrongCodeError || isMasterCodeMiss:
 		ipErr := recordVerifyCodeIpErrorInfo(remoteAddr, dest, lang)
 		if user != nil {
 			// Keep existing user-level error semantics when user is known.
-			return recordVerifyCodeErrorInfo(user, dest, lang)
+			return false, recordVerifyCodeErrorInfo(user, dest, lang)
 		}
-		return ipErr
+		return false, ipErr
 	default:
-		return errors.New(result.Msg)
+		return false, errors.New(result.Msg)
+	}
+}
+
+func resetVerifyCodeLimit(user *User, remoteAddr, dest string) {
+	resetVerifyCodeIpErrorTimes(remoteAddr, dest)
+	if user != nil {
+		resetVerifyCodeErrorTimes(user, dest)
 	}
 }

@@ -30,6 +30,11 @@ import (
 // @Success 200 {array} object.Group The Response object
 // @router /get-groups [get]
 func (c *ApiController) GetGroups() {
+	if scope := c.getDelegatedScope(); scope != nil {
+		c.getDelegatedGroups(scope)
+		return
+	}
+
 	owner := c.Ctx.Input.Query("owner")
 	limit := c.Ctx.Input.Query("pageSize")
 	page := c.Ctx.Input.Query("p")
@@ -164,30 +169,34 @@ func (c *ApiController) GetGroups() {
 // @Tag Group API
 // @Description get group
 // @Param   id     query    string  true        "The id ( owner/name ) of the group"
+// @Param   withUsers     query    string  false        "Set to false to skip loading the group's users"
 // @Success 200 {object} object.Group The Response object
 // @router /get-group [get]
 func (c *ApiController) GetGroup() {
 	id := c.Ctx.Input.Query("id")
+	withUsers := c.Ctx.Input.Query("withUsers")
 	includeAdminUserDetails := c.Ctx.Input.Query("includeAdminUserDetails") == "true"
-	owner, name, err := util.GetOwnerAndNameFromIdWithError(id)
-	if err != nil {
-		c.ResponseError(err.Error())
-		return
-	}
-
-	currentUser := c.requireOrganizationAccess(owner)
-	if currentUser == nil && !c.IsAdmin() {
-		return
-	}
-	if !c.IsAdmin() {
-		allowed, err := object.CanUserManageGroup(owner, currentUser.Name, name)
+	scope := c.getDelegatedScope()
+	if scope == nil {
+		owner, name, err := util.GetOwnerAndNameFromIdWithError(id)
 		if err != nil {
 			c.ResponseError(err.Error())
 			return
 		}
-		if !allowed {
-			c.ResponseError(c.T("auth:Unauthorized operation"))
+		currentUser := c.requireOrganizationAccess(owner)
+		if currentUser == nil && !c.IsAdmin() {
 			return
+		}
+		if !c.IsAdmin() {
+			allowed, err := object.CanUserManageGroup(owner, currentUser.Name, name)
+			if err != nil {
+				c.ResponseError(err.Error())
+				return
+			}
+			if !allowed {
+				c.ResponseError(c.T("auth:Unauthorized operation"))
+				return
+			}
 		}
 	}
 
@@ -197,10 +206,17 @@ func (c *ApiController) GetGroup() {
 		return
 	}
 
-	err = object.ExtendGroupWithUsers(group)
-	if err != nil {
-		c.ResponseError(err.Error())
+	if scope != nil && (group == nil || group.Owner != scope.Organization || !scope.HasGroup(group.Name)) {
+		c.ResponseError(c.T("auth:Unauthorized operation"))
 		return
+	}
+
+	if withUsers != "false" {
+		err = object.ExtendGroupWithUsers(group)
+		if err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
 	}
 
 	if includeAdminUserDetails {
@@ -238,7 +254,6 @@ func (c *ApiController) UpdateGroup() {
 		c.ResponseError(err.Error())
 		return
 	}
-
 	var group object.Group
 	err = json.Unmarshal(c.Ctx.Input.RequestBody, &group)
 	if err != nil {
@@ -246,7 +261,21 @@ func (c *ApiController) UpdateGroup() {
 		return
 	}
 
-	if !c.IsAdmin() {
+	if scope := c.getDelegatedScope(); scope != nil {
+		oldGroup, err := object.GetGroup(id)
+		if err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
+		if oldGroup == nil {
+			c.ResponseError(c.T("auth:Unauthorized operation"))
+			return
+		}
+		if err = scope.CheckGroupUpdate(oldGroup, &group, c.GetAcceptLanguage()); err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
+	} else if !c.IsAdmin() {
 		currentUser := c.requireOrganizationAccess(owner)
 		if currentUser == nil {
 			return
@@ -277,7 +306,7 @@ func (c *ApiController) UpdateGroup() {
 		group.CreatedTime = oldGroup.CreatedTime
 	}
 
-	c.Data["json"] = wrapActionResponse(object.UpdateGroup(id, &group, c.IsGlobalAdmin(), c.GetAcceptLanguage()))
+	c.Data["json"] = WrapActionResponse(object.UpdateGroup(id, &group, c.IsGlobalAdmin(), c.GetAcceptLanguage()))
 	c.ServeJSON()
 }
 
@@ -296,7 +325,15 @@ func (c *ApiController) AddGroup() {
 		return
 	}
 
-	if c.IsAdmin() {
+	if scope := c.getDelegatedScope(); scope != nil {
+		if !c.requireOrganizationPermission(group.Owner) {
+			return
+		}
+		if err = scope.CheckGroupUpdate(nil, &group, c.GetAcceptLanguage()); err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
+	} else if c.IsAdmin() {
 		if !c.requireOrganizationPermission(group.Owner) {
 			return
 		}
@@ -321,7 +358,7 @@ func (c *ApiController) AddGroup() {
 		group.IsTopGroup = false
 	}
 
-	c.Data["json"] = wrapActionResponse(object.AddGroup(&group))
+	c.Data["json"] = WrapActionResponse(object.AddGroup(&group))
 	c.ServeJSON()
 }
 
@@ -337,6 +374,22 @@ func (c *ApiController) DeleteGroup() {
 	err := json.Unmarshal(c.Ctx.Input.RequestBody, &group)
 	if err != nil {
 		c.ResponseError(err.Error())
+		return
+	}
+
+	if scope := c.getDelegatedScope(); scope != nil {
+		storedGroup, err := object.GetGroup(util.GetId(group.Owner, group.Name))
+		if err != nil {
+			c.ResponseError(err.Error())
+			return
+		}
+		if storedGroup == nil || storedGroup.Owner != scope.Organization || !scope.HasGroup(storedGroup.Name) || scope.IsRootGroup(storedGroup.Name) {
+			c.ResponseError(c.T("auth:Unauthorized operation"))
+			return
+		}
+		group = object.Group{Owner: storedGroup.Owner, Name: storedGroup.Name}
+		c.Data["json"] = WrapActionResponse(object.DeleteGroup(&group))
+		c.ServeJSON()
 		return
 	}
 
@@ -365,6 +418,6 @@ func (c *ApiController) DeleteGroup() {
 		}
 	}
 
-	c.Data["json"] = wrapActionResponse(object.DeleteGroup(targetGroup))
+	c.Data["json"] = WrapActionResponse(object.DeleteGroup(targetGroup))
 	c.ServeJSON()
 }

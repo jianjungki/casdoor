@@ -4,6 +4,16 @@ import {Link, useLocation, useNavigate, useParams} from "react-router-dom";
 import {ShieldCheck, Users} from "lucide-react";
 import {UnauthorizedPage} from "@/components/common/UnauthorizedPage";
 import {Alert, AlertDescription, AlertTitle} from "@/components/ui/alert";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import {Avatar, AvatarFallback, AvatarImage} from "@/components/ui/avatar";
 import {Badge} from "@/components/ui/badge";
 import {Button} from "@/components/ui/button";
@@ -21,20 +31,25 @@ import {SearchableSelect} from "@/components/common/SearchableSelect";
 import {EditPageShell} from "@/components/crud/EditPageShell";
 import {EditableTable} from "@/components/crud/EditableTable";
 import {MapTable} from "@/components/crud/MapTable";
-import {FormRow, formGridClass} from "@/components/crud/FormRow";
+import {formGridClass} from "@/components/crud/FormRow";
 import {AffiliationAddressSelect, AffiliationField, useAffiliation} from "@/components/user/AffiliationSelect";
 import {CartTable} from "@/components/user/CartTable";
-import {CasdoorAppQrCode, CasdoorAppUrl} from "@/components/user/CasdoorAppConnector";
+import {CasdoorAppQrCode, CasdoorAppUrl, CasdoorAuthenticatorLink} from "@/components/user/CasdoorAppConnector";
 import {ConsentTable} from "@/components/user/ConsentTable";
+import {MySessionTable} from "@/components/user/MySessionTable";
+import {MyAgentConnections, MyCibaRequests, MyVaultCredentials} from "@/components/agent/MyAgentAccess";
 import {FaceIdTable} from "@/components/user/FaceIdTable";
 import {CropperDivModal, UserImageField} from "@/components/user/CropperDivModal";
 import {ThirdPartyLogins} from "@/components/user/OAuthWidget";
 import {AccountItemRow, AccountItemsProvider} from "@/components/user/AccountItemRow";
+import {DisableMfaButton} from "@/components/user/DisableMfaButton";
 import {EnableMfaButton} from "@/components/user/EnableMfaButton";
 import {TotpMfaType} from "@/components/auth/mfa/constants";
+import {MfaItemsTable} from "@/components/auth/mfa/MfaItemsTable";
 import {isAccountItemVisible} from "@/lib/account-items";
 import {PasswordModal} from "@/components/user/PasswordModal";
 import {ResetModal} from "@/components/user/ResetModal";
+import {PersonalDataActions, RevealButton} from "@/ee/components/user/PersonalInfo";
 import {TransactionTable} from "@/components/user/TransactionTable";
 import {WebauthnCredentialTable} from "@/components/user/WebauthnCredentialTable";
 import {useAccount} from "@/hooks/use-account";
@@ -47,6 +62,7 @@ import * as MfaBackend from "@/backend/MfaBackend";
 import * as TransactionBackend from "@/backend/TransactionBackend";
 import * as UserBackend from "@/backend/UserBackend";
 import * as Setting from "@/lib/setting";
+import {canDelegated, isDelegatedAdmin, isDelegatedAdminOf} from "@/ee/lib/delegated-admin";
 
 /** the value a Radix tab needs for the account item whose `tab` is the empty string */
 const DEFAULT_TAB = "__default__";
@@ -69,8 +85,9 @@ const ADDRESS_TAGS = [
 export default function UserEditPage({self}: {self?: boolean} = {}) {
   const params = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const {account, accessToken, reload: reloadAccount} = useAccount();
-  const returnUrl = new URLSearchParams(useLocation().search).get("returnUrl") ?? "";
+  const returnUrl = new URLSearchParams(location.search).get("returnUrl") ?? "";
   // "/account" edits the signed-in user, every other route takes the name from the URL
   const organizationName = self ? account?.owner ?? "" : params.organizationName ?? "";
   const userName = self ? account?.name ?? "" : params.userName ?? "";
@@ -89,9 +106,10 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
   };
   const [organization, setOrganization] = React.useState<any>({});
   const [mfaItems, setMfaItems] = React.useState<any[]>([]);
-  const [removingMfa, setRemovingMfa] = React.useState(false);
   // the signup application drives the 3rd-party login rows and the reset-code flow
   const [application, setApplication] = React.useState<any>(null);
+  // until the user's organization is known, the page cannot tell which rows are hidden
+  const [applicationLoaded, setApplicationLoaded] = React.useState(false);
   const [transactions, setTransactions] = React.useState<any[]>([]);
 
   const organizations = useOrganizationOptions();
@@ -100,14 +118,88 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
   const groupList = useGroupList(owner);
 
   const {record: user, updateField, updateFields, loading, denied, mode, setMode, reload} = useEditRecord<any>({
-    fetch: () => UserBackend.getUser(organizationName, userName),
+    // the account items can hide the organization and name from the user, but the page
+    // still needs them to recognize the signed-in user and to save to the right user
+    fetch: () => UserBackend.getUser(organizationName, userName).then((res: any) => {
+      if (res.status === "ok" && res.data) {
+        res.data = {...res.data, owner: res.data.owner || organizationName, name: res.data.name || userName};
+      }
+      return res;
+    }),
     deps: [organizationName, userName],
   });
   const affiliation = useAffiliation(application, user);
+  // users in built-in are global admins, so the server refuses new ones until the
+  // organization allows it; say so before the form is filled in, not after saving
+  const [builtInOrganization, setBuiltInOrganization] = React.useState<any>(null);
+  const addingToBuiltIn = mode === "add" && user?.owner === "built-in";
+  React.useEffect(() => {
+    if (!addingToBuiltIn) {
+      return;
+    }
+    OrganizationBackend.getOrganization("admin", "built-in").then((res: any) => {
+      if (res.status === "ok" && res.data) {
+        setBuiltInOrganization(res.data);
+      }
+    });
+  }, [addingToBuiltIn]);
+
+  const allowBuiltInUsers = async() => {
+    const res: any = await OrganizationBackend.updateOrganization("admin", "built-in", {
+      ...builtInOrganization,
+      hasPrivilegeConsent: true,
+    });
+    if (res.status === "ok") {
+      setBuiltInOrganization({...builtInOrganization, hasPrivilegeConsent: true});
+      Setting.showMessage("success", i18next.t("general:Successfully saved"));
+    } else {
+      Setting.showMessage("error", res.msg);
+    }
+  };
 
   React.useEffect(() => {
     setMfaItems(user?.multiFactorAuths ?? []);
   }, [user]);
+
+  // the ID verification provider an admin has to finish: {provider, integrationId, installed, cause}
+  const [idvSetup, setIdvSetup] = React.useState<any>(null);
+  const [verifying, setVerifying] = React.useState(false);
+  const requestVerification = (target: any) => {
+    setVerifying(true);
+    // a check on the service's own page, such as photographing a passport, comes back here
+    const back = `${window.location.origin}${location.pathname}?idv=return${window.location.hash}`;
+    UserBackend.verifyIdentification(target.owner, target.name, "", back).then((res: any) => {
+      if (res.status === "ok") {
+        if (res.data2?.status === "redirect" && res.data2.redirectUrl) {
+          window.location.href = res.data2.redirectUrl;
+        } else if (res.data2?.status === "pending") {
+          Setting.showMessage("info", i18next.t("user:The verification is still being processed, try again later"));
+        } else {
+          Setting.showMessage("success", i18next.t("user:Identity verification successful"));
+          reload();
+        }
+      } else if (res.code === "idv-unavailable" && res.data?.provider) {
+        setIdvSetup(res.data);
+      } else {
+        Setting.showMessage("error", res.msg);
+      }
+    }).finally(() => setVerifying(false));
+  };
+  const idvReturnHandled = React.useRef(false);
+  React.useEffect(() => {
+    if (idvReturnHandled.current || !user?.name || mode === "add") {
+      return;
+    }
+    const params = new URLSearchParams(location.search);
+    if (params.get("idv") !== "return") {
+      return;
+    }
+    idvReturnHandled.current = true;
+    params.delete("idv");
+    navigate({pathname: location.pathname, search: params.toString()}, {replace: true});
+    requestVerification(user);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.name, mode]);
 
   React.useEffect(() => {
     OrganizationBackend.getOrganization("admin", organizationName).then((res: any) => {
@@ -122,11 +214,14 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
     if (mode === "add" || !organizationName || !userName) {
       return;
     }
-    ApplicationBackend.getUserApplication(organizationName, userName).then((res: any) => {
-      if (res.status === "ok") {
-        setApplication(res.data ?? null);
-      }
-    });
+    setApplicationLoaded(false);
+    ApplicationBackend.getUserApplication(organizationName, userName)
+      .then((res: any) => {
+        if (res.status === "ok") {
+          setApplication(res.data ?? null);
+        }
+      })
+      .finally(() => setApplicationLoaded(true));
     TransactionBackend.getTransactions(organizationName, "", "", "user", userName).then((res: any) => {
       if (res.status === "ok") {
         setTransactions(res.data ?? []);
@@ -151,14 +246,26 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
     return <UnauthorizedPage />;
   }
 
-  if (loading || user === null || (self && !account)) {
+  if (loading || user === null || (self && !account) || (mode !== "add" && !applicationLoaded)) {
     return <Loading />;
   }
 
-  const isAdmin = Setting.isLocalAdminUser(account);
-  const isSelf = account?.owner === user.owner && account?.name === user.name;
+  const isSelf = Setting.isSelfUser(account, user);
+  const isLocalAdmin = Setting.isLocalAdminUser(account);
+  // a delegated admin edits the users of their groups like an admin, except making admins and renaming
+  const isDelegated = !isLocalAdmin && !isSelf && isDelegatedAdmin(account) && (mode === "add" || isDelegatedAdminOf(account, user));
+  const isAdmin = isLocalAdmin || isDelegated;
   const isScopedAdminEditor = mode === "add" ? Setting.isScopedAdmin(account) : user.canManage === true;
   const canEditBasic = isAdmin || isScopedAdminEditor || mode === "add";
+  // The form layout and MFA items are a per-organization policy, and `get-user-application`
+  // is the only way a non-admin can read their own organization, so prefer it over the
+  // admin-only `get-organization` this page also fetches.
+  const userOrganization = application?.organizationObj ?? organization;
+  // only offer the methods in the MFA items, an enabled one stays so it can still be edited or disabled
+  const allowedMfaTypes = Setting.getAllowedMfaTypes(user, userOrganization);
+  const visibleMfaItems = mfaItems.filter(
+    (item: any) => item.enabled || allowedMfaTypes.length === 0 || allowedMfaTypes.includes(item.mfaType),
+  );
 
   const save = async(exitAfterSave: boolean) => {
     const isAdd = mode === "add";
@@ -213,20 +320,6 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
     });
   };
 
-  const deleteMfa = () => {
-    setRemovingMfa(true);
-    return MfaBackend.DeleteMfa({owner: user.owner, name: user.name})
-      .then((res: any) => {
-        if (res.status === "ok") {
-          Setting.showMessage("success", i18next.t("general:Successfully deleted"));
-          setMfaItems(res.data ?? []);
-        } else {
-          Setting.showMessage("error", i18next.t("general:Failed to delete"));
-        }
-      })
-      .finally(() => setRemovingMfa(false));
-  };
-
   const verifyIdentification = () => {
     if (!user.idCard || !user.idCardType) {
       Setting.showMessage("error", i18next.t("user:Please fill in ID card information first"));
@@ -236,24 +329,19 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
       Setting.showMessage("error", i18next.t("user:Please fill in your real name first"));
       return;
     }
-    // the backend picks the provider and the logged-in user itself
-    UserBackend.verifyIdentification(user.owner, user.name, "").then((res: any) => {
-      if (res.status === "ok") {
-        Setting.showMessage("success", i18next.t("user:Identity verification successful"));
-        reload();
-      } else {
-        Setting.showMessage("error", res.msg);
-      }
-    });
+    // the backend picks the provider, and installs one from the Marketplace if the organization has none
+    requestVerification(user);
   };
 
-  // The form layout is a per-organization policy, and `get-user-application` is the
-  // only way a non-admin can read their own organization, so prefer it over the
-  // admin-only `get-organization` this page also fetches.
-  const userOrganization = application?.organizationObj ?? organization;
   const isSelfOrAdmin = isSelf || isAdmin;
 
   const avatarUrl = Setting.getEffectiveAvatarUrl(user);
+
+  const extraInputs: Record<string, React.ReactNode> = {
+    "Deleted time": <Input value={Setting.getFormattedDate(user.deletedTime) ?? ""} disabled />,
+    "Last signin time": <Input value={Setting.getFormattedDate(user.lastSigninTime) ?? ""} disabled />,
+    "Last signin IP": <Input value={user.lastSigninIp ?? ""} disabled />,
+  };
 
   const rows: Record<string, React.ReactNode> = {
     "Organization": (
@@ -276,7 +364,7 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
     ),
     "Name": (
       <AccountItemRow name="Name" labelKey="general:Name">
-        <Input value={user.name ?? ""} disabled={!canEditBasic} onChange={(e) => updateField("name", e.target.value)} />
+        <Input value={user.name ?? ""} disabled={!canEditBasic || (isDelegated && mode !== "add")} onChange={(e) => updateField("name", e.target.value)} />
       </AccountItemRow>
     ),
     "Display name": (
@@ -321,8 +409,17 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
     ),
     "Email": (
       <AccountItemRow name="Email" labelKey="general:Email">
-        <div className="flex gap-2">
+        <div className="flex items-center gap-2">
           <Input type="email" value={user.email ?? ""} disabled={!canEditBasic} onChange={(e) => updateField("email", e.target.value)} />
+          {!isSelf ? <RevealButton userId={`${user.owner}/${user.name}`} field="email" value={user.email} onReveal={(v) => updateField("email", v)} /> : null}
+          {isAdmin ? (
+            <label className="flex shrink-0 items-center gap-2 text-sm">
+              <Switch checked={!!user.emailVerified} onCheckedChange={(v) => updateField("emailVerified", v)} />
+              {i18next.t("user:Verified")}
+            </label>
+          ) : user.emailVerified ? (
+            <Badge variant="success">{i18next.t("user:Verified")}</Badge>
+          ) : null}
           {/* the backend resolves the current user itself, so only the user can reset their own */}
           {isSelf ? (
             <ResetModal application={application} destType="email" buttonText={i18next.t("user:Reset Email...")} />
@@ -341,6 +438,7 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
             />
           </div>
           <Input value={user.phone ?? ""} disabled={!canEditBasic} onChange={(e) => updateField("phone", e.target.value)} />
+          {!isSelf ? <RevealButton userId={`${user.owner}/${user.name}`} field="phone" value={user.phone} onReveal={(v) => updateField("phone", v)} /> : null}
           {isSelf ? (
             <ResetModal
               application={application}
@@ -410,7 +508,7 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
     ),
     "Country/Region": (
       <AccountItemRow name="Country/Region" labelKey="user:Country/Region">
-        <Input value={user.region ?? ""} onChange={(e) => updateField("region", e.target.value)} />
+        <RegionSelect value={user.region ?? ""} onChange={(v) => updateField("region", v)} />
       </AccountItemRow>
     ),
     "Location": (
@@ -580,7 +678,10 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
     ),
     "ID card": (
       <AccountItemRow name="ID card" labelKey="user:ID card">
-        <Input value={user.idCard ?? ""} onChange={(e) => updateField("idCard", e.target.value)} />
+        <div className="flex items-center gap-2">
+          <Input value={user.idCard ?? ""} onChange={(e) => updateField("idCard", e.target.value)} />
+          {!isSelf ? <RevealButton userId={`${user.owner}/${user.name}`} field="idCard" value={user.idCard} onReveal={(v) => updateField("idCard", v)} /> : null}
+        </div>
       </AccountItemRow>
     ),
     "Real name": (
@@ -616,14 +717,35 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
         <div className="flex items-center gap-2">
           <Button
             // the verification result is written back to the saved user, so it needs the user to exist
-            disabled={!!user.isVerified || mode === "add"}
+            disabled={!!user.isVerified || mode === "add" || verifying}
             onClick={verifyIdentification}
           >
             {user.isVerified ? i18next.t("user:Verified") : i18next.t("user:Verify Identity")}
           </Button>
-          {user.isVerified ? (
+          {isAdmin ? (
+            <Switch checked={!!user.isVerified} onCheckedChange={(v) => updateField("isVerified", v)} />
+          ) : user.isVerified ? (
             <Badge variant="success">{i18next.t("user:Identity verified")}</Badge>
           ) : null}
+          <AlertDialog open={!!idvSetup} onOpenChange={(open) => !open && setIdvSetup(null)}>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>{i18next.t("user:Set up ID verification")}</AlertDialogTitle>
+                <AlertDialogDescription>
+                  {idvSetup?.installed
+                    ? i18next.t("user:Casdoor installed the plugin %s from the Marketplace for ID verification, fill in its keys and users can verify").replace("%s", idvSetup.integrationId)
+                    : i18next.t("user:The ID verification provider %s does not work").replace("%s", idvSetup?.provider ?? "")}
+                </AlertDialogDescription>
+                {!idvSetup?.installed && idvSetup?.cause ? (
+                  <p className="break-all rounded-md bg-muted px-3 py-2 font-mono text-xs text-muted-foreground">{idvSetup.cause}</p>
+                ) : null}
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>{i18next.t("general:Cancel")}</AlertDialogCancel>
+                <AlertDialogAction onClick={() => navigate(`/providers/${idvSetup.provider}`)}>{i18next.t("user:Fill in the keys")}</AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
         </div>
       </AccountItemRow>
     ),
@@ -643,7 +765,13 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
     ),
     "UID number": (
       <AccountItemRow name="UID number" labelKey="general:UID number">
-        <Input value={user.uidNumber ?? ""} onChange={(e) => updateField("uidNumber", e.target.value)} />
+        <Input
+          type="number"
+          min={0}
+          step={1}
+          value={user.uidNumber ?? 0}
+          onChange={(e) => updateField("uidNumber", Setting.myParseInt(e.target.value))}
+        />
       </AccountItemRow>
     ),
     "Ranking": (
@@ -753,7 +881,7 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
             userName={userName}
             organization={userOrganization}
             account={account}
-            disabled={!isAdmin && !isSelf}
+            disabled={(!isAdmin && !isSelf) || (isDelegated && !canDelegated(account, "passwords"))}
             onPasswordUpdated={() => updateField("needUpdatePassword", false)}
           />
         )}
@@ -771,7 +899,7 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
       <AccountItemRow name="Is admin" labelKey="user:Is admin">
         <Switch
           checked={!!user.isAdmin}
-          disabled={!isAdmin}
+          disabled={!isLocalAdmin}
           onCheckedChange={(v) => updateField("isAdmin", v)}
         />
       </AccountItemRow>
@@ -783,6 +911,9 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
           disabled={!isAdmin}
           onCheckedChange={(v) => updateField("isForbidden", v)}
         />
+        {user.pendingApproval ? (
+          <p className="mt-1 text-xs text-muted-foreground">{i18next.t("user:Waiting for approval, turn it off to approve the user")}</p>
+        ) : null}
       </AccountItemRow>
     ),
     "Is deleted": (
@@ -804,40 +935,7 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
     ),
     "MFA items": (
       <AccountItemRow name="MFA items" labelKey="general:MFA items" block>
-        <EditableTable
-          rows={user.mfaItems ?? []}
-          onChange={(rows) => updateField("mfaItems", rows)}
-          newRow={() => ({name: "Email", rule: "Optional"})}
-          columns={[
-            {
-              key: "name",
-              title: i18next.t("general:Name"),
-              width: 220,
-              render: (row: any, _i, patch) => (
-                <SearchableSelect
-                  value={row.name}
-                  onChange={(v) => patch({name: v})}
-                  options={["Email", "SMS", "TOTP"].map((item) => ({value: item, label: item}))}
-                />
-              ),
-            },
-            {
-              key: "rule",
-              title: i18next.t("application:Rule"),
-              width: 220,
-              render: (row: any, _i, patch) => (
-                <SearchableSelect
-                  value={row.rule}
-                  onChange={(v) => patch({rule: v})}
-                  options={["Optional", "Prompted", "Required"].map((item) => ({
-                    value: item,
-                    label: i18next.t(`general:${item}`),
-                  }))}
-                />
-              ),
-            },
-          ]}
-        />
+        <MfaItemsTable rows={user.mfaItems} onChange={(rows) => updateField("mfaItems", rows)} />
       </AccountItemRow>
     ),
     "Managed accounts": (
@@ -873,10 +971,13 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
               title: i18next.t("general:Password"),
               width: 180,
               render: (row: any, _i, patch) => (
+                // a saved password comes back as "***" and stays as it is until a new one is typed
                 <Input
                   type="password"
-                  value={row.password ?? ""}
-                  onChange={(e) => patch({password: e.target.value})}
+                  autoComplete="new-password"
+                  value={row.password === "***" ? "" : row.password ?? ""}
+                  placeholder={row.password === "***" ? i18next.t("user:Saved, type to change") : ""}
+                  onChange={(e) => patch({password: e.target.value === "" && row.password === "***" ? "***" : e.target.value})}
                 />
               ),
             },
@@ -895,6 +996,10 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
       <AccountItemRow name="MFA accounts" labelKey="user:MFA accounts" block>
         <div className="space-y-2">
           {/* the Casdoor Authenticator app takes these over by scanning the QR / opening the link */}
+          <p className="text-sm text-muted-foreground">
+            {i18next.t("user:Scan the QR code with Casdoor Authenticator to sync these MFA accounts to your phone")}
+          </p>
+          <CasdoorAuthenticatorLink />
           <div className="flex flex-wrap gap-2">
             <Popover>
               <PopoverTrigger asChild>
@@ -988,16 +1093,31 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
         <Input value={Setting.getFormattedDate(user.lastChangePasswordTime) ?? ""} disabled />
       </AccountItemRow>
     ),
+    "Deleted time": (
+      <AccountItemRow name="Deleted time" labelKey="user:Deleted time">
+        {extraInputs["Deleted time"]}
+      </AccountItemRow>
+    ),
+    "Last signin time": (
+      <AccountItemRow name="Last signin time" labelKey="user:Last signin time">
+        {extraInputs["Last signin time"]}
+      </AccountItemRow>
+    ),
+    "Last signin IP": (
+      <AccountItemRow name="Last signin IP" labelKey="user:Last signin IP">
+        {extraInputs["Last signin IP"]}
+      </AccountItemRow>
+    ),
     "Multi-factor authentication": (
       <AccountItemRow name="Multi-factor authentication" labelKey="mfa:Multi-factor authentication" block>
         <div className="space-y-2">
           <div className="divide-y rounded-lg border">
-            {mfaItems.length === 0 ? (
+            {visibleMfaItems.length === 0 ? (
               <div className="p-4 text-center text-sm text-muted-foreground">
                 {i18next.t("general:No data")}
               </div>
             ) : (
-              mfaItems.map((item: any) => (
+              visibleMfaItems.map((item: any) => (
                 <div key={item.mfaType} className="flex flex-wrap items-center gap-2 p-3">
                   <span className="text-sm font-medium">{item.mfaType}</span>
                   {item.secret ? (
@@ -1036,16 +1156,13 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
           </div>
           <div className="flex gap-2">
             {mfaItems.some((item: any) => item.enabled) ? (
-              <ConfirmButton
-                variant="destructive"
-                size="sm"
-                loading={removingMfa}
-                title={`${i18next.t("general:Sure to disable")}?`}
-                description={i18next.t("mfa:Multi-factor authentication")}
-                onConfirm={deleteMfa}
-              >
-                {i18next.t("general:Disable")}
-              </ConfirmButton>
+              <DisableMfaButton
+                user={user}
+                organization={userOrganization}
+                isSelf={isSelf}
+                mfaItems={mfaItems}
+                onDisabled={setMfaItems}
+              />
             ) : null}
           </div>
         </div>
@@ -1150,25 +1267,39 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
         <ConsentTable table={user.applicationScopes ?? []} onUpdateTable={reload} />
       </AccountItemRow>
     ),
+    // only the user can list and end its own sessions, administrators use the Sessions page
+    "Sessions": isSelf && mode !== "add" ? (
+      <AccountItemRow name="Sessions" labelKey="general:Sessions" block>
+        <MySessionTable />
+      </AccountItemRow>
+    ) : null,
+    // what acts for the user is the user's to see and stop, administrators use the AI Connections page
+    "AI apps": isSelf && mode !== "add" ? (
+      <AccountItemRow name="AI apps" labelKey="agent:AI apps" block>
+        <MyAgentConnections />
+      </AccountItemRow>
+    ) : null,
+    "Connected accounts": isSelf && mode !== "add" ? (
+      <AccountItemRow name="Connected accounts" labelKey="agent:Connected accounts" block>
+        <MyVaultCredentials />
+      </AccountItemRow>
+    ) : null,
+    "Approvals": isSelf && mode !== "add" ? (
+      <AccountItemRow name="Approvals" labelKey="agent:Approvals" block>
+        <MyCibaRequests />
+      </AccountItemRow>
+    ) : null,
   };
 
-  // rows this frontend adds on top of the antd list; no account item governs them
-  const extraRows = (
-    <>
-      <FormRow block labelKey="user:Is verified">
-        <Switch checked={!!user.isVerified} disabled={!isAdmin} onCheckedChange={(v) => updateField("isVerified", v)} />
-      </FormRow>
-      <FormRow block labelKey="user:Deleted time">
-        <Input value={Setting.getFormattedDate(user.deletedTime) ?? ""} disabled />
-      </FormRow>
-      <FormRow block labelKey="user:Last signin time">
-        <Input value={Setting.getFormattedDate(user.lastSigninTime) ?? ""} disabled />
-      </FormRow>
-      <FormRow block labelKey="user:Last signin IP">
-        <Input value={user.lastSigninIp ?? ""} disabled />
-      </FormRow>
-    </>
-  );
+  // organizations whose account items predate these rows still see them, in the first tab
+  const configuredItemNames = new Set(((userOrganization?.accountItems ?? []) as any[]).map((item) => item.name));
+  const extraRows = Object.entries(extraInputs)
+    .filter(([name]) => !configuredItemNames.has(name))
+    .map(([name, input]) => (
+      <AccountItemRow key={name} labelKey={`user:${name}`}>
+        {input}
+      </AccountItemRow>
+    ));
 
   // `organization.accountItems` decides which rows appear, in which order and
   // under which tab, exactly as getUniqueTabs()/getAccountItemsByTab() do in
@@ -1205,6 +1336,40 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
       onSave={save}
       saving={saving}
     >
+      {addingToBuiltIn && builtInOrganization && !builtInOrganization.hasPrivilegeConsent ? (
+        <Alert variant="warning" className="mb-4">
+          <AlertTitle>{i18next.t("user:Users in built-in are global administrators")}</AlertTitle>
+          <AlertDescription>
+            <p>
+              {i18next.t(
+                "user:A user in the built-in organization can manage every organization, application and user of this Casdoor, so adding users to built-in is turned off. To let a colleague manage your own users and applications, create an organization and add them to it as an admin (turn on \"Is admin\").",
+              )}
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Button size="sm" asChild>
+                <Link to="/organizations">{i18next.t("user:Create an organization instead")}</Link>
+              </Button>
+              <ConfirmButton
+                size="sm"
+                variant="outline"
+                destructive={false}
+                title={i18next.t("user:Allow adding global administrators?")}
+                description={i18next.t(
+                  "user:This turns on \"Has privilege consent\" for the built-in organization. Every user you add to built-in will be able to manage this whole Casdoor.",
+                )}
+                onConfirm={allowBuiltInUsers}
+              >
+                {i18next.t("user:Allow adding users to built-in")}
+              </ConfirmButton>
+              <Button size="sm" variant="ghost" asChild>
+                <a href="https://casdoor.ai/docs/basic/core-concepts#how-does-casdoor-manage-itself" target="_blank" rel="noreferrer">
+                  {i18next.t("general:Learn more")}
+                </a>
+              </Button>
+            </div>
+          </AlertDescription>
+        </Alert>
+      ) : null}
       {isSelf && user.needUpdatePassword ? (
         <Alert variant="warning" className="mb-4">
           <AlertTitle>{i18next.t("user:You need to update your password")}</AlertTitle>
@@ -1222,12 +1387,11 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
         isSelfOrAdmin={isSelfOrAdmin}
         user={user}
       >
-        {visibleAccountItems.length === 0 ? (
+        {configuredItemNames.size === 0 ? (
           // the organization configures no account items (or has not loaded yet);
           // showing every row beats showing an empty form
           <div className={formGridClass}>
             {Object.entries(rows).map(([name, row]) => <React.Fragment key={name}>{row}</React.Fragment>)}
-            {extraRows}
           </div>
         ) : tabNames.length <= 1 ? (
           <div className={formGridClass}>
@@ -1252,6 +1416,11 @@ export default function UserEditPage({self}: {self?: boolean} = {}) {
           </Tabs>
         )}
       </AccountItemsProvider>
+      {isSelf ? (
+        <div className={formGridClass}>
+          <PersonalDataActions user={user} organization={userOrganization} />
+        </div>
+      ) : null}
     </EditPageShell>
   );
 }

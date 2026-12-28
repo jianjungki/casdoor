@@ -39,7 +39,7 @@ func init() {
 	ReFieldWhiteList, _ = regexp.Compile(`^[A-Za-z0-9]+$`)
 	ReFieldWhiteListIdentifier, _ = regexp.Compile(`^[A-Za-z][A-Za-z0-9_]*$`)
 	ReUserName, _ = regexp.Compile("^[a-zA-Z0-9]+([-._][a-zA-Z0-9]+)*$")
-	ReUserNameWithEmail, _ = regexp.Compile(`^([a-zA-Z0-9]+([-._][a-zA-Z0-9]+)*)|([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})$`) // Add support for email formats
+	ReUserNameWithEmail, _ = regexp.Compile(`^(([a-zA-Z0-9]+([-._][a-zA-Z0-9]+)*)|([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}))$`) // Add support for email formats
 }
 
 func IsEmailValid(email string) bool {
@@ -123,8 +123,20 @@ func GetCountryCode(prefix string, phone string) (string, error) {
 	return countryCode, nil
 }
 
+var secretFields = []string{
+	"password", "passwordsalt", "clientsecret", "clientsecret2", "accesssecret", "secretkey",
+	"privatekey", "totpsecret", "recoverycodes", "masterpassword", "masterverificationcode",
+	"defaultpassword", "passwordobfuscatorkey", "sshpassword", "webauthncredentials", "faceids",
+	"refreshtoken", "refreshtokenhash", "idtoken", "idtokenhash", "originaltoken",
+	"originalrefreshtoken", "registrationaccesstoken", "codechallenge", "accesstokenhash",
+	"managedaccounts", "mfaaccounts", "httpheaders", "kerberoskeytab",
+}
+
 func FilterField(field string) bool {
-	return ReFieldWhiteList.MatchString(field)
+	if !ReFieldWhiteList.MatchString(field) {
+		return false
+	}
+	return !InSlice(secretFields, strings.ToLower(field))
 }
 
 // FilterSQLIdentifier validates that field is a safe SQL column identifier.
@@ -149,5 +161,8 @@ func IsValidOrigin(origin string) (bool, error) {
 	}
 
 	res := originHostOnly == "http://localhost" || originHostOnly == "https://localhost" || originHostOnly == "http://127.0.0.1" || originHostOnly == "http://casdoor-authenticator" || strings.HasSuffix(originHostOnly, ".chromiumapp.org")
+	// the browser extension that fills sign-in forms calls the API with a bearer token from its service worker, a
+	// cross-origin request with cookies is still treated as anonymous
+	res = res || urlObj.Scheme == "chrome-extension" || urlObj.Scheme == "moz-extension"
 	return res, nil
 }
