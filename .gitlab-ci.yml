@@ -4,6 +4,7 @@ workflow:
     - if: '$CI_COMMIT_BRANCH =~ /^(main|master|dev)$/'
     - if: '$CI_COMMIT_BRANCH == "feat/add-admin-users"'
     - if: '$CI_COMMIT_BRANCH == "fix/dingtalk-sync-group-parent-hierarchy"'
+    - if: '$CI_COMMIT_BRANCH == "syner"'
     - when: never
 
 variables:
@@ -22,8 +23,8 @@ variables:
   IMAGE_TAG_COMMIT: $CI_COMMIT_SHORT_SHA
   # Full paths: GitLab may leave nested $HARBOR_DOCKER_PROXY empty, and an
   # empty --build-arg would override the Dockerfile default with a blank image.
-  NODE_IMAGE: "test-harbor.vzoom.com/docker/library/node:20.20.1"
-  GO_IMAGE: "test-harbor.vzoom.com/docker/library/golang:1.25.8"
+  NODE_IMAGE: "test-harbor.vzoom.com/docker/library/node:24.22.3"
+  GO_IMAGE: "test-harbor.vzoom.com/docker/library/golang:1.26.10"
   ALPINE_IMAGE: "test-harbor.vzoom.com/docker/library/alpine:latest"
   DEBIAN_IMAGE: "test-harbor.vzoom.com/docker/library/debian:latest"
 
@@ -85,4 +86,5 @@ casdoor_build:
     - if: '$CI_COMMIT_BRANCH =~ /^(main|master|dev)$/'
     - if: '$CI_COMMIT_BRANCH == "feat/add-admin-users"'
     - if: '$CI_COMMIT_BRANCH == "fix/dingtalk-sync-group-parent-hierarchy"'
+    - if: '$CI_COMMIT_BRANCH == "syner"'
     - when: never
