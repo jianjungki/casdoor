@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/casdoor/casdoor/conf"
-	"github.com/casdoor/casdoor/edition"
 	"github.com/casdoor/casdoor/util"
 	"github.com/xorm-io/core"
 )
@@ -237,7 +236,6 @@ func (setting *Setting) apply() {
 	updatedTime, _ := time.Parse(time.RFC3339, setting.UpdatedTime)
 	currentHeadHtml.Store(&headHtmlState{html: setting.HeadHtml, updatedTime: updatedTime})
 
-	edition.SetStoredLicense(setting.License)
 }
 
 func GetDefaultEmailProvider() (*Provider, error) {
@@ -302,7 +300,6 @@ func init() {
 
 func InitSetting() {
 	initBuiltInSetting().apply()
-	initLicenseReporter()
 
 	util.SafeGoroutine(func() {
 		ticker := time.NewTicker(time.Minute)

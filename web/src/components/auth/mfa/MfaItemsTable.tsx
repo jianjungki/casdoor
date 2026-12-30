@@ -1,7 +1,7 @@
 import i18next from "i18next";
 import {SelectField} from "@/components/common/SelectField";
 import {EditableTable} from "@/components/crud/EditableTable";
-import {EmailMfaType, PushMfaType, RadiusMfaType, SmsMfaType, TotpMfaType} from "@/components/auth/mfa/constants";
+import {EmailMfaType, RadiusMfaType, SmsMfaType, TotpMfaType} from "@/components/auth/mfa/constants";
 import * as Setting from "@/lib/setting";
 
 /** The stored name is the backend's MFA type, not the label shown in the dropdown. */
@@ -10,7 +10,6 @@ const MFA_ITEMS = [
   {id: EmailMfaType, name: "Email"},
   {id: TotpMfaType, name: "App"},
   {id: RadiusMfaType, name: "RADIUS"},
-  {id: PushMfaType, name: "Push"},
 ];
 
 /** `general:Optional` and friends do not exist; the antd table uses these. */
@@ -20,7 +19,7 @@ const MFA_RULES: Record<string, string> = {
   "Required": "organization:Required",
 };
 
-/** The "MFA items" table shared by the organization and user edit pages, as web-old's MfaTable. */
+/** The "MFA items" table shared by the organization and user edit pages. */
 export function MfaItemsTable({rows, onChange}: {rows: any[] | undefined | null; onChange: (rows: any[]) => void}) {
   const items = rows ?? [];
 

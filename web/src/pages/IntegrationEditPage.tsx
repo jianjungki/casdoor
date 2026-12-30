@@ -1,6 +1,6 @@
 import * as React from "react";
 import i18next from "i18next";
-import {ArrowLeft, ExternalLink} from "lucide-react";
+import {ArrowLeft} from "lucide-react";
 import {Link, useNavigate, useParams} from "react-router-dom";
 import {Badge} from "@/components/ui/badge";
 import {Button} from "@/components/ui/button";
@@ -11,7 +11,7 @@ import {Loading} from "@/components/common/Loading";
 import {useAccount} from "@/hooks/use-account";
 import * as ApplicationBackend from "@/backend/ApplicationBackend";
 import * as IntegrationBackend from "@/backend/IntegrationBackend";
-import {IntegrationLogo, getMarketplaceSiteUrl, fillVariables, getIntegrationTypeLabel, getLocalized, getActionKind, parseBundle, renderInlineText, getActionText} from "@/lib/integration";
+import {IntegrationLogo, fillVariables, getIntegrationTypeLabel, getLocalized, getActionKind, parseBundle, renderInlineText, getActionText} from "@/lib/integration";
 import * as Setting from "@/lib/setting";
 
 /** An installed integration: what it created, and the rest of the setup with this Casdoor's own values filled in. */
@@ -22,7 +22,6 @@ export default function IntegrationEditPage() {
 
   const [integration, setIntegration] = React.useState<any>(undefined);
   const [application, setApplication] = React.useState<any>(null);
-  const [latest, setLatest] = React.useState("");
 
   React.useEffect(() => {
     IntegrationBackend.getIntegration(organizationName, integrationName).then((res: any) => {
@@ -37,12 +36,6 @@ export default function IntegrationEditPage() {
           if (appRes.status === "ok") {
             setApplication(appRes.data);
           }
-        });
-      }
-      if (res.data && res.data.source !== "file") {
-        IntegrationBackend.getMarketplaceIndex(organizationName).then((indexRes: any) => {
-          const item = indexRes.data?.integrations?.find((i: any) => i.id === res.data.integrationId);
-          setLatest(item?.latest ?? "");
         });
       }
     });
@@ -80,26 +73,16 @@ export default function IntegrationEditPage() {
     {label: i18next.t("general:Name"), children: integration.name},
     {
       label: i18next.t("integration:Integration"),
-      children: integration.source === "file" ? (
+      children: (
         <span className="flex items-center gap-2">
           {integration.integrationId}
-          <Badge variant="secondary">{i18next.t("integration:Installed from file")}</Badge>
+          {integration.source === "file" ? <Badge variant="secondary">{i18next.t("integration:Installed from file")}</Badge> : null}
         </span>
-      ) : (
-        <a className="inline-flex items-center gap-1 underline-offset-4 hover:underline" href={`${getMarketplaceSiteUrl()}/integrations/${integration.integrationId}/`} target="_blank" rel="noreferrer">
-          {integration.integrationId}
-          <ExternalLink className="size-3.5" />
-        </a>
       ),
     },
     {
       label: i18next.t("system:Version"),
-      children: (
-        <span className="flex items-center gap-2">
-          {integration.version}
-          {latest && latest !== integration.version ? <Badge variant="warning">{i18next.t("integration:Update available")}: {latest}</Badge> : null}
-        </span>
-      ),
+      children: integration.version,
     },
     {
       label: i18next.t("general:Application"),
@@ -122,21 +105,6 @@ export default function IntegrationEditPage() {
       children: (
         <div className="space-y-0.5">
           {(bundle?.manifest?.permissions?.hosts ?? []).map((host: string) => <div key={host}><code className="font-mono text-xs">{host}</code></div>)}
-        </div>
-      ),
-    },
-    {
-      label: i18next.t("integration:Downloads"),
-      hidden: !bundle?.manifest?.downloads?.length || integration.source === "file",
-      children: (
-        <div className="flex flex-wrap gap-2">
-          {(bundle?.manifest?.downloads ?? []).map((path: string) => (
-            <Button key={path} variant="outline" size="sm" asChild>
-              <a href={`${Setting.ServerUrl}/api/download-marketplace-file?owner=${encodeURIComponent(integration.owner)}&integrationId=${encodeURIComponent(integration.integrationId)}&path=${encodeURIComponent(path)}`}>
-                {path.split("/").pop()}
-              </a>
-            </Button>
-          ))}
         </div>
       ),
     },

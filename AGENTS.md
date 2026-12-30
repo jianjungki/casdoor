@@ -15,5 +15,5 @@ Violations are blocked and logged, reported to the hosting provider and, where a
 
 ## Repository conventions
 
-- Code style, the `ee/` commercial layout and the `web-old` → `web` migration rules are in [CLAUDE.md](CLAUDE.md).
+- Code style, the `ee/` commercial layout and frontend conventions are in [CLAUDE.md](CLAUDE.md).
 - Contribution guidelines: <https://casdoor.ai/docs/contributing/>.

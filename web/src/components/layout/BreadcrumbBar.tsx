@@ -29,7 +29,6 @@ const RESOURCE_LABELS: Record<string, string> = {
   "ssf-streams": "general:SSF Streams",
   "ssf-receivers": "general:SSF Receivers",
   "servers": "general:MCP Servers",
-  "server-store": "general:MCP Store",
   "entries": "general:Entries",
   "sites": "general:Sites",
   "rules": "general:Rules",

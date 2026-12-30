@@ -30,16 +30,10 @@ export default function SettingEditPage() {
   const updateSetting = async(record) => {
     const res = await SettingBackend.updateSetting(record);
     if (res.status === "ok") {
-      // the console reads this switch only when the page loads, so the Casdoor Cloud links and upgrade offers would stay
-      // as they were until a reload; a new account object makes the header, sidebar and dashboard render again
       Conf.setConfig({
-        showCloudPromotion: Conf.ThemeShowcase || !!record.showCloudPromotion,
         customHtmlAllowedTags: record.customHtmlAllowedTags ?? [],
         hasDefaultEmailProvider: !!record.defaultEmailProvider,
       });
-      if (Conf.Edition === "Community" && !Conf.ThemeShowcase) {
-        Conf.setConfig({hideUpgrades: !record.showCloudPromotion});
-      }
       if (account) {
         setAccount({...account});
       }
@@ -74,7 +68,6 @@ export default function SettingEditPage() {
       suffix: i18next.t("usage:seconds"),
     },
     {type: "number", name: "recordRetentionDays", labelKey: "setting:Default record retention days", min: 0},
-    {type: "switch", name: "showCloudPromotion", labelKey: "setting:Show Casdoor Cloud links and upgrade offers"},
     {
       type: "select",
       name: "defaultEmailProvider",

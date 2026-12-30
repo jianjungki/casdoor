@@ -6,4 +6,4 @@ Any use of AI to scan, probe, fuzz, or attempt to discover or exploit vulnerabil
 
 ## Repository conventions
 
-See AGENTS.md and CLAUDE.md for code style, the `ee/` commercial layout and the `web-old` → `web` migration rules.
+See AGENTS.md and CLAUDE.md for code style, the `ee/` commercial layout and frontend conventions.

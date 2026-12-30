@@ -1,6 +1,4 @@
 import i18next from "i18next";
-import {Link} from "react-router-dom";
-import {Button} from "@/components/ui/button";
 import {CrudListPage} from "@/components/crud/CrudListPage";
 import {dateColumn, linkColumn, organizationColumn, textColumn} from "@/components/crud/columns";
 import type {ColumnDef} from "@/components/crud/types";
@@ -63,11 +61,6 @@ export default function IntegrationListPage() {
       deps={[organizationName]}
       fetch={(q) =>
         IntegrationBackend.getIntegrations(organizationName, q.page, q.pageSize, q.searchedColumn, q.searchText, q.sortField, q.sortOrder)
-      }
-      toolbar={
-        <Button asChild>
-          <Link to="/marketplace">{i18next.t("general:Marketplace")}</Link>
-        </Button>
       }
       readOnly={readOnly}
       editUrl={(r) => `/integrations/${r.owner}/${r.name}`}

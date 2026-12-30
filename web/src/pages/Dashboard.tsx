@@ -23,17 +23,6 @@ import {Loading} from "@/components/common/Loading";
 import {PageHeader} from "@/components/crud/PageHeader";
 import {useAccount} from "@/hooks/use-account";
 import * as DashboardBackend from "@/backend/DashboardBackend";
-import * as SystemBackend from "@/backend/SystemInfo";
-import * as Conf from "@/Conf";
-import {
-  type DashboardSecurity,
-  EditionHero,
-  SecurityChecks,
-  SigninRisk,
-  getPostureScore,
-  getSecurityChecks,
-  hasEdition,
-} from "@/components/dashboard/EditionDashboard";
 import * as Setting from "@/lib/setting";
 
 /**
@@ -114,10 +103,7 @@ export default function Dashboard() {
   const [providerData, setProviderData] = React.useState<any[] | null>(null);
   const [mfaData, setMfaData] = React.useState<any>(null);
   const [heatmapData, setHeatmapData] = React.useState<any>(null);
-  const [securityData, setSecurityData] = React.useState<DashboardSecurity | null>(null);
-  const [license, setLicense] = React.useState<any>(null);
   const [loading, setLoading] = React.useState(true);
-  const [getStartedShown, setGetStartedShown] = React.useState(false);
 
   const load = React.useCallback(() => {
     if (!account) {
@@ -144,16 +130,12 @@ export default function Dashboard() {
       DashboardBackend.getDashboardProviders(org),
       DashboardBackend.getDashboardMfa(org),
       DashboardBackend.getDashboardHeatmap(org),
-      DashboardBackend.getDashboardSecurity(org),
-      SystemBackend.getLicense(),
     ])
-      .then(([dash, providers, mfa, heatmap, security, licenseRes]) => {
+      .then(([dash, providers, mfa, heatmap]) => {
         apply(dash, setData);
         apply(providers, setProviderData);
         apply(mfa, setMfaData);
         apply(heatmap, setHeatmapData);
-        apply(security, setSecurityData);
-        apply(licenseRes, setLicense);
       })
       .finally(() => setLoading(false));
   }, [account]);
@@ -217,25 +199,16 @@ export default function Dashboard() {
     value: item.count,
   }));
 
-  // the look follows the edition the page runs as, which a demo site lets the visitor switch
-  const edition = Conf.Edition;
-  const checks = securityData ? getSecurityChecks(securityData, getDashboardOrganization(account)) : [];
-  const score = securityData ? getPostureScore(securityData, checks) : 0;
-  // without the commercial edition the card is only an offer, shown blurred
   // the global admin of a Casdoor with only a few organizations and applications, where the card reads whether the
   // first steps are done; it shows nothing once they are
   const showGetStarted = Setting.isAdminUser(account) && at("organizationCounts", 30) <= 3 && at("applicationCounts", 30) <= 5;
-  const showSigninRisk = hasEdition(edition, "Commercial") || !Conf.isUpgradeHidden("Commercial");
 
   return (
     <div className="space-y-5">
       <PageHeader title={i18next.t("general:Dashboard")} />
 
       <CloudDashboardBanner />
-      {showGetStarted ? <GetStartedCard organizationCount={at("organizationCounts", 30)} applicationCount={at("applicationCounts", 30)} onShownChange={setGetStartedShown} /> : null}
-
-      {/* in a new Casdoor the edition and its security posture come after the statistics, getting started comes first */}
-      {showGetStarted && getStartedShown ? null : <EditionHero edition={edition} license={license} data={securityData} checks={checks} score={score} />}
+      {showGetStarted ? <GetStartedCard organizationCount={at("organizationCounts", 30)} applicationCount={at("applicationCounts", 30)} /> : null}
 
       {/* Key metrics */}
       {/* Eight across only once there is room for the labels; below that they
@@ -265,15 +238,6 @@ export default function Dashboard() {
         <StatCard title={i18next.t("general:Applications")} value={at("applicationCounts", 30)} icon={<AppWindow />} to="/applications" />
         <StatCard title={i18next.t("application:Providers")} value={at("providerCounts", 30)} icon={<Plug />} to="/providers" />
       </div>
-
-      {showGetStarted && getStartedShown ? <EditionHero edition={edition} license={license} data={securityData} checks={checks} score={score} /> : null}
-
-      {securityData ? (
-        <div className={`grid gap-4 [&>*]:min-w-0 ${showSigninRisk ? "xl:grid-cols-2" : ""}`}>
-          <SecurityChecks edition={edition} checks={checks} />
-          {showSigninRisk ? <SigninRisk edition={edition} data={securityData} /> : null}
-        </div>
-      ) : null}
 
       {/* 30-day trend + provider distribution */}
       <div className="grid gap-4 xl:grid-cols-[7fr_5fr] [&>*]:min-w-0">

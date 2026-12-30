@@ -211,16 +211,12 @@ func metaPath(bundlePath string) string {
 	return "meta.json"
 }
 
-// The paid integrations aren't on the CDN: the Marketplace server lists them in paid-index.json and gives their
-// files only to a Casdoor that sends a commercial or enterprise license, written into the files it gives.
-var defaultMarketplaceServerUrls = []string{"https://marketplace.casdoor.com/data", "https://marketplace.casdoor.cn/data"}
-
 const licenseHeader = "X-Casdoor-License"
 
 func GetMarketplaceServerUrls() []string {
-	serverUrl := conf.GetConfigString("marketplaceServerUrl")
+	serverUrl := strings.TrimSpace(conf.GetConfigString("marketplaceServerUrl"))
 	if serverUrl == "" {
-		return defaultMarketplaceServerUrls
+		return nil
 	}
 	return []string{strings.TrimSuffix(serverUrl, "/")}
 }

@@ -1,9 +1,7 @@
 # web — the Casdoor console
 
 The Casdoor frontend, on **shadcn/ui + Tailwind CSS** and built with Vite. It
-started as a port of the Ant Design console, which is kept for reference at
-`../web-old` and is no longer built or served; both talk to the same Go backend
-over the same REST endpoints.
+talks to the Go backend over the REST endpoints.
 
 ```
 Vite 5 · React 19 · TypeScript · Tailwind CSS 3 · shadcn/ui (Radix) · react-router 6 · i18next · reactflow
@@ -80,34 +78,6 @@ Two things worth knowing when writing a spec:
 `public/` carries the two standalone scripts `routers/lightweight_auth_filter.go`
 serves (`AuthCallbackHandler.js`, `ProviderHintRedirect.js`); Vite copies them to
 the build root, so a Docker image gets them without needing `public/` at runtime.
-
-## How it maps to `../web-old`
-
-| `web-old` (antd) | `web` (shadcn) |
-| --- | --- |
-| `src/backend/*.js` | `src/backend/*.ts` — same functions, same endpoints, `any`-typed params |
-| `src/Setting.js` | `src/lib/setting.tsx` — the pure logic is ported verbatim; antd renderers replaced |
-| `src/auth/Util.js`, `Provider.js`, `Obfuscator.js` | `src/auth/*.ts` — ported verbatim (PKCE, OAuth/CAS/SAML query handling) |
-| `src/locales/**` | copied from the antd console, same 11 bundled languages, plus 9 strings for rows it does not render |
-| `BaseListPage` | `components/crud/CrudListPage` + `hooks/use-table-data` |
-| antd `<Table>` | `components/crud/DataTable` (server-side paging, per-column search, sort, filter menus) |
-| a column's `render` that only wraps the cell in a link | `ColumnDef.link` / `linkExternal`, which keeps the search highlight inside the link |
-| antd `<Result status="403">` | `components/common/UnauthorizedPage` |
-| `<Row><Col>` label rows | `components/crud/FormRow` |
-| antd `message` | `sonner` toasts (`Setting.showMessage` keeps the same signature) |
-| antd `ConfigProvider` dark algorithm | Tailwind `dark` class; the theme is stored under the same `themeAlgorithm` localStorage key, so it survives switching between the two frontends |
-| `common/Editor.js` (CodeMirror) | `components/common/CodeEditor` |
-| `table/*.js` sub-tables | `components/crud/EditableTable` |
-| antd `<Descriptions bordered>` | `components/common/DescriptionList` |
-| antd `<Drawer>` | `components/ui/sheet` |
-| `OpenClawSessionGraphUtils.js` | `lib/openclaw-graph.ts` — same layout, still `reactflow` |
-| trace helpers inside `EntryMessageViewer.js` | `lib/otlp-trace.ts` |
-
-Behaviour deliberately preserved: the `newXxx()` default objects
-(`src/pages/defaults.ts`), the "add" flow (list page hands the object to the edit
-page through router state, the edit page POSTs `add-x`), the organization
-selector broadcasting `storageOrganizationChanged`, and the sign-in payloads
-(`signinMethod`, password obfuscation, MFA re-post, PKCE state round-trip).
 
 ## What is covered
 

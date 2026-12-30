@@ -62,10 +62,10 @@ export let MaxItemsForFlatMenu = 7;
 
 // The demo sites rotate the Marketplace themes on their pages and let visitors pick one
 export let ThemeShowcase = false;
-export let MarketplaceUrl = "https://cdn.jsdelivr.net/gh/casdoor/casdoor-integrations@dist";
+export let MarketplaceUrl = "";
 
 // An on-premise license was sold by contract: its console does not offer the higher editions
-export let HideUpgrades = false;
+export let HideUpgrades = true;
 
 // A hosted instance of Casdoor Cloud: its upgrade offers lead to the change of its plan in the console of Casdoor Cloud
 export let UpgradeUrl = "";
@@ -79,7 +79,7 @@ export function isUpgradeHidden(required: string): boolean {
 export let AllowCustomFooter = false;
 
 // the links to Casdoor Cloud in the console, which a global admin can turn off in the global settings
-export let ShowCloudPromotion = true;
+export let ShowCloudPromotion = false;
 
 // the elements a global admin lets organization admins use in the custom HTML of applications besides the default ones
 export let CustomHtmlAllowedTags: string[] = [];

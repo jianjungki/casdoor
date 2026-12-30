@@ -38,7 +38,6 @@ function getNavItemNodes(): TreeNode[] {
           children: [
             {key: "/applications", title: i18next.t("general:Applications")},
             {key: "/providers", title: i18next.t("application:Providers")},
-            {key: "/marketplace", title: i18next.t("general:Marketplace")},
             {key: "/integrations", title: i18next.t("general:Integrations")},
             {key: "/resources", title: i18next.t("general:Resources")},
             {key: "/certs", title: i18next.t("general:Certs")},
@@ -51,7 +50,6 @@ function getNavItemNodes(): TreeNode[] {
           children: [
             {key: "/agents", title: i18next.t("general:Agents")},
             {key: "/servers", title: i18next.t("general:MCP Servers")},
-            {key: "/server-store", title: i18next.t("general:MCP Store")},
             {key: "/entries", title: i18next.t("general:Entries")},
             {key: "/sites", title: i18next.t("general:Sites")},
             {key: "/rules", title: i18next.t("general:Rules")},
@@ -66,8 +64,6 @@ function getNavItemNodes(): TreeNode[] {
             {key: "/models", title: i18next.t("general:Models")},
             {key: "/adapters", title: i18next.t("general:Adapters")},
             {key: "/enforcers", title: i18next.t("general:Enforcers")},
-            {key: "/privileged-accounts", title: i18next.t("pam:Privileged accounts")},
-            {key: "/privileged-access", title: i18next.t("pam:Privileged access")},
           ],
         },
         {
@@ -101,7 +97,6 @@ function getNavItemNodes(): TreeNode[] {
           title: i18next.t("general:Admin"),
           children: [
             {key: "/sysinfo", title: i18next.t("general:System Info")},
-            {key: "/cluster", title: i18next.t("system:Cluster")},
             {key: "/settings", title: i18next.t("general:Global Settings")},
             {key: "/forms", title: i18next.t("general:Forms")},
             {key: "/syncers", title: i18next.t("general:Syncers")},

@@ -73,7 +73,7 @@ export function MfaVerify({formValues, authParams, mfaProps, application, onSucc
   // The backend answers with every enabled factor; the user starts on their
   // preferred one and can switch to any of the others.
   const factors: any[] = React.useMemo(
-    () => (Array.isArray(mfaProps) ? mfaProps : [mfaProps]).filter(Boolean),
+    () => (Array.isArray(mfaProps) ? mfaProps : [mfaProps]).filter(Boolean).filter((item) => item.mfaType !== PushMfaType),
     [mfaProps],
   );
   const [selectedType, setSelectedType] = React.useState<string | undefined>(

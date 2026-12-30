@@ -149,3 +149,7 @@ func (c *ApiController) GetCertLoginApplication(name string) (*object.Applicatio
 	}
 	return application, nil
 }
+
+// LocalizeEditionError is kept for the dormant enterprise controllers. Errors from edition.Require
+// already explain that the feature is not available in this Community-only build.
+func (c *ApiController) LocalizeEditionError(resp *Response) {}

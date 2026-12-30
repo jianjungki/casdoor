@@ -22,9 +22,6 @@ import (
 	"github.com/beego/beego/v2/server/web"
 	"github.com/casdoor/casdoor/authz"
 	"github.com/casdoor/casdoor/conf"
-	"github.com/casdoor/casdoor/ee"
-	"github.com/casdoor/casdoor/ee/tlsserver"
-	"github.com/casdoor/casdoor/ee/tracing"
 	"github.com/casdoor/casdoor/ldap"
 	"github.com/casdoor/casdoor/object"
 	"github.com/casdoor/casdoor/proxy"
@@ -65,7 +62,7 @@ func runServer() {
 	// web.BConfig.WebConfig.Session.SessionCookieSameSite = http.SameSiteNoneMode
 
 	routers.InitAPI()
-	unlockStartup := ee.LockClusterStartup()
+	unlockStartup := func() {}
 	object.InitFlag()
 	object.InitAdapter()
 	object.CreateTables()
@@ -85,7 +82,6 @@ func runServer() {
 		return
 	}
 
-	ee.InitCluster()
 	object.InitDefaultStorageProvider()
 	object.InitLogProviders()
 	object.InitLdapAutoSynchronizer()
@@ -100,11 +96,6 @@ func runServer() {
 	object.InitSamlAssertionStore()
 	object.InitExpirePermissions()
 	object.InitUpdateSubscriptionStates()
-	ee.InitSecurityPolicyJobs()
-	ee.InitPrivilegedAccessJobs()
-	ee.InitAccessReviewJobs()
-	tracing.Init()
-
 	object.InitSiteMap()
 	if len(object.SiteMap) != 0 {
 		object.InitRuleMap()
@@ -176,13 +167,10 @@ func runServer() {
 
 	// Start webhook delivery worker
 	object.StartWebhookDeliveryWorker()
-	ee.StartProvisioningWorker()
 
 	if len(object.SiteMap) != 0 {
 		service.Start()
 	}
-
-	tlsserver.Start(port, routers.RequestPathMiddleware)
 
 	web.RunWithMiddleWares(fmt.Sprintf(":%v", port), routers.RequestPathMiddleware)
 }

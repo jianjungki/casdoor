@@ -21,22 +21,16 @@ Enterprise License in `ee/LICENSE`; everything else is Apache 2.0. New paid feat
   `&eecontrollers.ApiController{}` in `routers/router.go`.
 - Go files in `ee` start with the enterprise license header, not the Apache one.
 
-# Frontend migration (`web-old` → `web`)
+# Frontend
 
-`web` is the shadcn/Tailwind rewrite of the antd frontend in `web-old`. Apart from
-the UI layer, `web` should behave exactly like `web-old` — same validations, same
-field formats, same conditions. When the two differ, `web-old` is the reference.
+`web` (shadcn/Tailwind, built with Vite) is the only console. It talks to the Go
+backend over the REST endpoints. New features and fixes go into `web`.
 
-`web-old` is deprecated and read-only: never modify it (code or locales). New
-features and fixes go into `web` only.
-
-Not migrated on purpose:
+Intentionally not included:
 
 - **AI assistant.** The `aiAssistantUrl` config, its header button and the iframe
-  drawer (`Conf.AiAssistantUrl` / `renderAiAssistant()` in `web-old/src/App.js`,
-  the `ai-assistant` entry of `WidgetItemTree`) are dropped. Do not port them.
+  drawer are dropped.
 - **Web3 providers.** The `Web3` category (MetaMask, Web3-Onboard) was removed
-  from the backend and `web`. Do not port `web-old`'s wallet sign-in code.
-  Wallet sign-in is the paid Marketplace plugin `web3-wallet` (an idp action
-  with a sign-in script, see `web/src/ee/lib/plugin-signin.ts`); keep its
-  code in the plugin, not in Casdoor.
+  from the backend and `web`. Wallet sign-in is the paid Marketplace plugin
+  `web3-wallet` (an idp action with a sign-in script, see
+  `web/src/ee/lib/plugin-signin.ts`); keep its code in the plugin, not in Casdoor.

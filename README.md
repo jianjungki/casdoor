@@ -15,7 +15,6 @@
     <a href="https://casdoor.ai"><strong>Website</strong></a> &middot;
     <a href="https://casdoor.ai/docs/overview"><strong>Documentation</strong></a> &middot;
     <a href="https://demo.casdoor.com"><strong>Live demo</strong></a> &middot;
-    <a href="https://www.casdoor.com/?utm_source=github&amp;utm_medium=readme&amp;utm_content=header"><strong>Casdoor Cloud</strong></a> &middot;
     <a href="https://discord.gg/5rPsrAzK7S"><strong>Discord</strong></a>
   </p>
 
@@ -103,8 +102,6 @@ Prefer not to install anything? Use the hosted demos:
 
 Both accept the same `built-in` / `admin` / `123` credentials.
 
-Want it hosted for production instead? [Casdoor Cloud](https://www.casdoor.com/pricing?utm_source=github&utm_medium=readme&utm_content=try) runs a dedicated Casdoor instance and database for you, kept up to date by the Casdoor team. It is the same open-source Casdoor, so you can move between Cloud and self-hosting at any time. New accounts get $20 in free credit to try it, so you can [start a free trial](https://admin.casdoor.com/signup?from=%2Finstances%2Fnew%3Ftier%3Dbasic%26period%3DPostPaid) without talking to anyone.
-
 ## 🤔 Why Casdoor
 
 Casdoor is a **complete identity provider**, not an authentication proxy and not a library you embed. It stores your users, issues the tokens, and gives you an admin console to manage all of it — so your applications can delegate login entirely and never handle a password themselves.
@@ -116,13 +113,9 @@ Casdoor is a **complete identity provider**, not an authentication proxy and not
 
 If all you need is a login screen in front of an existing reverse proxy, a smaller tool may suit you better. Casdoor is for when you want to own the user directory itself.
 
-Coming from another product? See how Casdoor compares with [Keycloak](https://www.casdoor.com/compare/keycloak?utm_source=github&utm_medium=readme&utm_content=why), [Auth0](https://www.casdoor.com/compare/auth0?utm_source=github&utm_medium=readme&utm_content=why), [Okta](https://www.casdoor.com/compare/okta?utm_source=github&utm_medium=readme&utm_content=why) and [others](https://www.casdoor.com/compare?utm_source=github&utm_medium=readme&utm_content=why).
-
 ## 📦 Installation
 
 Four supported paths, fastest first: the all-in-one Docker image, Docker Compose with MySQL, Helm on Kubernetes, and building from source. All of them end up at <http://localhost:8000>.
-
-> Rather not run the server, database and upgrades yourself? [Casdoor Cloud](https://www.casdoor.com/pricing?utm_source=github&utm_medium=readme&utm_content=install) gives you a dedicated Casdoor instance in the region you choose, with flat monthly pricing and no per-user fees.
 
 ### Docker — all-in-one (evaluation)
 
@@ -214,7 +207,7 @@ Guide: [Server installation](https://casdoor.ai/docs/basic/server-installation)
 At this point you have a running identity provider with nothing connected to it yet. Next:
 
 1. **Change the `admin` password.** `123` is a demo credential and must not survive contact with production.
-2. **[Connect your first application](https://casdoor.ai/docs/how-to-connect/overview)** — create an Application in the console, copy its Client ID and Client Secret, and point your app's OAuth/OIDC client at Casdoor. For Grafana, GitLab, Nextcloud and other popular apps, open **Marketplace** in the console instead: one click creates the application, and the setup guide shows the app's settings with your values filled in.
+2. **[Connect your first application](https://casdoor.ai/docs/how-to-connect/overview)** — create an Application in the console, copy its Client ID and Client Secret, and point your app's OAuth/OIDC client at Casdoor.
 3. **[Add an identity provider](https://casdoor.ai/docs/provider/overview)** if you want Google, GitHub or Entra ID sign-in.
 4. **[Pick an SDK](https://casdoor.ai/docs/category/integrations)** for your language, or call the [Public API](https://casdoor.ai/docs/basic/public-api) directly.
 
@@ -253,20 +246,12 @@ At this point you have a running identity provider with nothing connected to it 
 - **Webhooks** — push user and sign-in events into your own systems
 - **Customizable UI** — theme the login page and console per organization
 
-**🧩 Marketplace**
-
-Install ready-made integrations from the **Marketplace** page of the console. Casdoor creates the objects with your values filled in, and uninstalling removes them or restores what was there before. Browse them at **[marketplace.casdoor.com](https://marketplace.casdoor.com)**; contributions go to [casdoor-integrations](https://github.com/casdoor/casdoor-integrations).
-
-- **App integrations** — single sign-on for Grafana, GitLab, Nextcloud, Vaultwarden, Argo CD, Immich, Open WebUI, Portainer, Gitea and Proxmox VE, with a step-by-step guide for the app's side
-- **Identity provider templates** — sign in to Casdoor with Keycloak, authentik, ZITADEL, Authelia or GitLab Self-Managed
-- **Sign-in themes** — login page designs you can preview on your own application before installing
-
 ## 🧱 Technology stack
 
 Casdoor is a frontend–backend separated application:
 
 - **Backend** — Go with the [Beego](https://github.com/beego/beego) framework, exposing REST APIs ([repository root](https://github.com/casdoor/casdoor))
-- **Frontend** — React 18 with [shadcn/ui](https://ui.shadcn.com/) on Tailwind CSS, built with Vite ([`web/`](web)). The previous Ant Design console is kept for reference at [`web-old/`](web-old) and is no longer built or served.
+- **Frontend** — React 18 with [shadcn/ui](https://ui.shadcn.com/) on Tailwind CSS, built with Vite ([`web/`](web)).
 - **Database** — MySQL, PostgreSQL, SQLite, SQL Server and others through [XORM](https://xorm.io/)
 - **Cache** — Redis, optional; needed if you run more than one Casdoor replica
 
@@ -296,7 +281,7 @@ Official SDKs and framework integrations, by language:
 - **PHP** — [casdoor-php-sdk](https://github.com/casdoor/casdoor-php-sdk)
 - **Rust** — [casdoor-rust-sdk](https://github.com/casdoor/casdoor-rust-sdk)
 
-The complete list, including reverse proxies and third-party applications, is in the [Integrations](https://casdoor.ai/docs/category/integrations) documentation. Self-hosted apps with a one-click setup are on the [Casdoor Marketplace](https://marketplace.casdoor.com/apps/).
+The complete list, including reverse proxies and third-party applications, is in the [Integrations](https://casdoor.ai/docs/category/integrations) documentation.
 
 ## 🔒 Security
 
@@ -316,8 +301,6 @@ Before exposing a Casdoor instance to the internet:
 - **Discord** — [join the community](https://discord.gg/5rPsrAzK7S) for questions and help
 - **GitHub Discussions** — [ask and search here](https://github.com/casdoor/casdoor/discussions)
 - **GitHub Issues** — [bug reports and feature requests](https://github.com/casdoor/casdoor/issues)
-- **Commercial support** — [SLA-backed support, procurement docs and migration help](https://www.casdoor.com/enterprise?utm_source=github&utm_medium=readme&utm_content=support)
-- **Managed hosting** — [Casdoor Cloud](https://www.casdoor.com/?utm_source=github&utm_medium=readme&utm_content=support) runs and upgrades Casdoor for you
 
 ## 🌍 Contributing
 
@@ -326,14 +309,6 @@ Contributions are welcome. For anything larger than a small fix, **please open a
 Read the [contribution guidelines](https://casdoor.ai/docs/contributing/) before you start.
 
 **Translations.** User-facing strings in the web console go through [i18next](https://www.i18next.com/). When you add or change one under [`web/`](web), update the English catalog at [`web/src/locales/en/data.json`](web/src/locales/en/data.json). The other languages are translated on [Crowdin](https://crowdin.com/project/casdoor-site) and should not be edited by hand.
-
-## 🙌 Support Casdoor
-
-Casdoor is free and open source. If it saves you time, consider supporting its development on [Open Collective](https://opencollective.com/casdoor). Choosing [Casdoor Cloud](https://www.casdoor.com/?utm_source=github&utm_medium=readme&utm_content=sponsor) for hosting also funds the project directly.
-
-<a href="https://opencollective.com/casdoor#sponsor"><img src="https://opencollective.com/casdoor/tiers/sponsor.svg?avatarHeight=74" alt="Sponsors on Open Collective"></a>
-
-<a href="https://opencollective.com/casdoor#backer"><img src="https://opencollective.com/casdoor/tiers/backer.svg?avatarHeight=36" alt="Backers on Open Collective"></a>
 
 ## 📝 Citation
 

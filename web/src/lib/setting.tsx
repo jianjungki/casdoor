@@ -49,44 +49,13 @@ export const StaticBaseUrl = Conf.StaticBaseUrl;
 export const MAX_PAGE_SIZE = 25;
 export const SEARCH_DEBOUNCE_MS = 300;
 
-export const PricingUrl = "https://www.casdoor.com/pricing/self-hosted";
+export const PricingUrl = "";
 
-// The pricing page tagged with the place the link sits in, for the analytics of www.casdoor.com. It carries only
-// that place and the edition, never this deployment's address. A hosted instance goes to the change of its plan instead.
 export function getPricingUrl(placement: string, edition?: string): string {
-  if (Conf.UpgradeUrl) {
-    const params = new URLSearchParams({host: window.location.host});
-    if (edition && edition !== "Community") {
-      params.set("edition", edition.toLowerCase());
-    }
-    return `${Conf.UpgradeUrl}?${params}`;
-  }
-  const params = new URLSearchParams({utm_source: "casdoor", utm_medium: "product", utm_campaign: placement});
-  if (edition && edition !== "Community") {
-    params.set("edition", edition.toLowerCase());
-  }
-  return `${PricingUrl}?${params}`;
+  return "";
 }
 
-// the backend ends the message of a feature that needs a higher edition with " (<pricing page>)"
-const editionRequiredSuffix = ` (${PricingUrl})`;
-
 export function showMessage(type: "success" | "error" | "info" | "warning", text: string) {
-  if (type === "error" && typeof text === "string" && text.includes(editionRequiredSuffix)) {
-    if (Conf.HideUpgrades) {
-      toast.error(text.replace(editionRequiredSuffix, ""), {duration: 15000});
-      return;
-    }
-    toast.error(text.replace(editionRequiredSuffix, ""), {
-      duration: 15000,
-      action: {
-        label: i18next.t("general:View editions and pricing"),
-        onClick: () => window.open(getPricingUrl("error"), "_blank", "noopener,noreferrer"),
-      },
-    });
-    return;
-  }
-
   if (type === "success") {
     toast.success(text);
   } else if (type === "error") {
@@ -1995,7 +1964,7 @@ export function isMagicLinkEnabled(application) {
 }
 
 export function isCertLoginEnabled(application) {
-  return isSigninMethodEnabled(application, "Certificate");
+  return false;
 }
 
 

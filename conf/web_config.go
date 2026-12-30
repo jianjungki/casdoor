@@ -138,7 +138,8 @@ func GetWebConfig() *WebConfig {
 	}
 	config.MaxItemsForFlatMenu = maxItemsForFlatMenu
 
-	config.ThemeShowcase = GetConfigBool("themeShowcase") || IsDemoMode() || IsDemoDatabase()
+	// theme showcase and the marketplace fetch it performs are not part of this build
+	config.ThemeShowcase = false
 	if config.ThemeShowcase {
 		config.MarketplaceUrl = GetConfigString("marketplaceUrl")
 		// where the demo site of each edition is, e.g. "Commercial=https://demo-commercial.{domain},Enterprise=..."
@@ -168,7 +169,8 @@ func GetWebConfig() *WebConfig {
 	config.CustomHtmlAllowedTags = GetCustomHtmlAllowedTags()
 	config.HasDefaultEmailProvider = hasDefaultEmailProvider.Load()
 
-	config.ShowCloudPromotion = config.ThemeShowcase || (showCloudPromotion.Load() && config.Edition == "Community")
+	// this build never advertises Casdoor Cloud, even if an old global setting enabled it
+	config.ShowCloudPromotion = false
 
 	return config
 }

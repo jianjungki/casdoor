@@ -327,7 +327,7 @@ func initBuiltInApplication() {
 		Type:           "All",
 		Scopes:         []*ScopeItem{},
 		Logo:           fmt.Sprintf("%s/img/casdoor-logo_1185x256.png", conf.GetConfigString("staticBaseUrl")),
-		HomepageUrl:    "https://casdoor.org",
+		HomepageUrl:    "/",
 		Organization:   "built-in",
 		Cert:           "cert-built-in",
 		EnablePassword: true,

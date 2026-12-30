@@ -16,7 +16,7 @@ export function hasAgreementDoc(application: any) {
   return agreementDocs.some(({field}) => !!application?.[field]);
 }
 
-/** The "Agreement" rule that leaves the checkbox for the user to tick; any other rule, including web-old's "Signin" ones, starts it checked. */
+/** The "Agreement" rule that leaves the checkbox for the user to tick; any other rule starts it checked. */
 export const AGREEMENT_UNCHECKED_RULE = "Agreement - False";
 
 export function getAgreementDefaultValue(items: any[] | undefined) {

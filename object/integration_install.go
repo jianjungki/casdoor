@@ -36,12 +36,6 @@ import (
 	"github.com/xorm-io/core"
 )
 
-const (
-	defaultMarketplaceUrl = "https://cdn.jsdelivr.net/gh/casdoor/casdoor-integrations@dist"
-	// the same catalog served from mainland China, where jsDelivr is often unreachable
-	fallbackMarketplaceUrl = "https://marketplace.casdoor.cn/data"
-)
-
 type MarketplaceVersion struct {
 	Version        string `json:"version"`
 	CasdoorVersion string `json:"casdoorVersion"`
@@ -229,9 +223,9 @@ var (
 )
 
 func getMarketplaceUrls() []string {
-	marketplaceUrl := conf.GetConfigString("marketplaceUrl")
+	marketplaceUrl := strings.TrimSpace(conf.GetConfigString("marketplaceUrl"))
 	if marketplaceUrl == "" {
-		return []string{defaultMarketplaceUrl, fallbackMarketplaceUrl}
+		return nil
 	}
 	return []string{strings.TrimSuffix(marketplaceUrl, "/")}
 }
@@ -252,10 +246,14 @@ func GetMarketplaceIndex(refresh bool) (*MarketplaceIndex, error) {
 		return marketplaceIndexCache, nil
 	}
 
+	marketplaceUrls := getMarketplaceUrls()
+	if len(marketplaceUrls) == 0 {
+		return nil, fmt.Errorf("marketplace is disabled: set marketplaceUrl to a privately hosted catalog")
+	}
 	var baseUrl string
 	var data []byte
 	var err error
-	for _, baseUrl = range getMarketplaceUrls() {
+	for _, baseUrl = range marketplaceUrls {
 		data, err = FetchMarketplaceFileWithTimeout(baseUrl+"/index.json", false, marketplaceIndexTimeout)
 		if err == nil {
 			break

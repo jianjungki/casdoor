@@ -28,8 +28,6 @@ import (
 	"github.com/casdoor/casdoor/util"
 )
 
-const dataSourceUrl = "https://casdoor.ai/casdoor-data/data.json"
-
 type CVE struct {
 	Name        string   `json:"name"`
 	Code        string   `json:"code"`
@@ -136,23 +134,17 @@ func (v SecurityScanProvider) Scan(target string, command string) (string, error
 		return "", fmt.Errorf("scan provider sub type: %s is not supported", v.Type)
 	}
 
-	cves, fingerprints, err := getOnlineScanLists(&http.Client{Timeout: 10 * time.Second}, dataSourceUrl)
+	onlineList := strings.TrimSpace(v.OnlineList)
+	if onlineList == "" {
+		return "", fmt.Errorf("scan: set onlineList to a privately hosted scan dataset")
+	}
+	cves, fingerprints, err := getOnlineScanLists(v.getOnlineListHttpClient(), onlineList)
 	if err != nil {
 		return "", err
 	}
 
 	runtimeCVEList := buildCVEMap(cves)
 	runtimeFingerprintList := buildFingerprintList(fingerprints)
-
-	if strings.TrimSpace(v.OnlineList) != "" {
-		onlineCVEList, onlineFingerprintList, err := getOnlineScanLists(v.getOnlineListHttpClient(), v.OnlineList)
-		if err != nil {
-			logs.Warning("scan: failed to load online scan lists, onlineList = %s, err = %v", v.OnlineList, err)
-		} else {
-			mergeOnlineCVEs(runtimeCVEList, onlineCVEList)
-			runtimeFingerprintList = mergeOnlineFingerprints(runtimeFingerprintList, onlineFingerprintList)
-		}
-	}
 
 	scanTargets, err := v.getScanTargets(strings.TrimSpace(target))
 	if err != nil {

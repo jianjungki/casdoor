@@ -12,7 +12,6 @@ import {MfaEnableForm} from "@/components/auth/mfa/MfaEnableForm";
 import {MfaVerifySetupForm} from "@/components/auth/mfa/MfaVerifySetupForm";
 import {
   EmailMfaType,
-  PushMfaType,
   RadiusMfaType,
   SmsMfaType,
   TotpMfaType,
@@ -27,7 +26,6 @@ const MFA_TYPE_LABELS: {type: string; labelKey: string}[] = [
   {type: EmailMfaType, labelKey: "mfa:Use Email"},
   {type: TotpMfaType, labelKey: "mfa:Use Authenticator App"},
   {type: RadiusMfaType, labelKey: "mfa:Use Radius"},
-  {type: PushMfaType, labelKey: "mfa:Use Push Notification"},
 ];
 
 /** The factor the organization marks as "Required", used when the URL carries no "mfaType". */
